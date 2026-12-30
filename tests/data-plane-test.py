@@ -182,9 +182,14 @@ async def exercise_meter(helper: pathlib.Path, tmp: pathlib.Path) -> None:
                         "name": "alice",
                         "uuid": "11111111-1111-4111-8111-111111111111",
                         "usage_epoch": "epoch-1",
-                    }
+                    },
+                    {"name": "relay", "uuid": "22222222-2222-4222-8222-222222222222"},
                 ],
                 "data_plane": {"xray_api_port": 18182},
+                "xray": {
+                    "relay_inbounds": [{"name": "worker"}, {"name": "hk"}],
+                    "routes": [{"name": "hk"}],
+                },
                 "hysteria2": {"enabled": True},
             }
         ),
@@ -193,14 +198,22 @@ async def exercise_meter(helper: pathlib.Path, tmp: pathlib.Path) -> None:
     fake_source.write_text(
         """package main
 
-import "fmt"
+import (
+    "fmt"
+    "os"
+    "strings"
+    "time"
+)
 
 func main() {
-	fmt.Print(`{"stat":[
-		{"name":"user>>>alice@hk>>>traffic>>>uplink","value":"1000"},
-		{"name":"user>>>alice@hy2>>>traffic>>>downlink","value":"2000"},
-		{"name":"user>>>relay@worker>>>traffic>>>uplink","value":"9999"}
-	]}`)
+    switch strings.Join(os.Args[1:], " ") {
+    case "api statssys --server=127.0.0.1:18182":
+        fmt.Printf(`{"NumGoroutine":1,"Uptime":%d}`, time.Now().Unix()-1000000000)
+    case "api statsquery --server=127.0.0.1:18182 -pattern user>>> -reset=false":
+        fmt.Print(os.Getenv("TEST_STATS"))
+    default:
+        os.Exit(1)
+    }
 }
 """,
         encoding="utf-8",
@@ -211,22 +224,32 @@ func main() {
         check=True,
         cwd=ROOT,
     )
-    process = await asyncio.create_subprocess_exec(
-        str(helper),
-        "meter",
-        "--state",
-        str(state),
-        "--usage-file",
-        str(usage),
-        "--xray-bin",
-        str(fake_xray),
-        "--once",
-    )
-    assert await process.wait() == 0
+
+    async def scrape(stats: dict, *, success: bool = True) -> None:
+        process = await asyncio.create_subprocess_exec(
+            str(helper), "meter", "--state", str(state), "--usage-file", str(usage),
+            "--xray-bin", str(fake_xray), "--once",
+            env={**os.environ, "TEST_STATS": json.dumps(stats)},
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await process.communicate()
+        assert (process.returncode == 0) == success, stderr
+
+    stats = {"stat": [
+        {"name": "user>>>alice@hk>>>traffic>>>uplink", "value": "1000"},
+        {"name": "user>>>alice@hy2>>>traffic>>>downlink", "value": 2000},
+        {"name": "user>>>relay@worker>>>traffic>>>uplink", "value": "9999"},
+        {"name": "user>>>relay@hk>>>traffic>>>uplink", "value": 42},
+        {"name": "user>>>unconfigured@hk>>>traffic>>>uplink", "value": 321},
+        {"name": "user>>>alice@hk>>>traffic>>>downlink"},
+    ]}
+    await scrape(stats)
+    await scrape(stats)
     ledger = json.loads(usage.read_text(encoding="utf-8"))
     assert ledger["users"]["alice"]["uplink"] == 1000
     assert ledger["users"]["alice"]["downlink"] == 2000
-    assert "relay" not in ledger["users"]
+    assert ledger["users"]["relay"]["uplink"] == 42
+    assert "unconfigured" not in ledger["users"]
     month_key = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m")
     monthly = ledger["users"]["alice"].get("monthly", {})
     assert month_key in monthly
@@ -236,22 +259,19 @@ func main() {
     state_value = json.loads(state.read_text(encoding="utf-8"))
     state_value["users"][0]["usage_epoch"] = "epoch-2"
     state.write_text(json.dumps(state_value), encoding="utf-8")
-    process = await asyncio.create_subprocess_exec(
-        str(helper),
-        "meter",
-        "--state",
-        str(state),
-        "--usage-file",
-        str(usage),
-        "--xray-bin",
-        str(fake_xray),
-        "--once",
-    )
-    assert await process.wait() == 0
+    previous = usage.read_bytes()
+    stats["stat"][0]["value"] = "invalid"
+    await scrape(stats, success=False)
+    assert usage.read_bytes() == previous
+    stats["stat"][0]["value"] = 1200
+    await scrape(stats)
     reset = json.loads(usage.read_text(encoding="utf-8"))
     assert reset["users"]["alice"]["usage_epoch"] == "epoch-2"
-    assert reset["users"]["alice"]["uplink"] == 1000
-    assert reset["users"]["alice"]["downlink"] == 2000
+    assert reset["users"]["alice"]["uplink"] == 0
+    assert reset["users"]["alice"]["downlink"] == 0
+    stats["stat"][0]["value"] = 1234
+    await scrape(stats)
+    assert json.loads(usage.read_text(encoding="utf-8"))["users"]["alice"]["uplink"] == 34
 
 
 async def run() -> None:

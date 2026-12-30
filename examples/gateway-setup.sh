@@ -13,7 +13,7 @@ EDGE=/usr/local/sbin/etxr
   --cert /etc/letsencrypt/live/HK_DOMAIN/fullchain.pem \
   --key /etc/letsencrypt/live/HK_DOMAIN/privkey.pem
 
-"$EDGE" user add --name USER_A
+"$EDGE" user add --nodes '*' --name USER_A
 
 # Exit credentials must match the VLESS inbound created on each exit node.
 "$EDGE" exit add \

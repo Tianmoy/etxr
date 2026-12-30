@@ -450,59 +450,77 @@ func (s *limiterServer) handleUDP(
 	var client *net.UDPAddr
 	var targets sync.Map
 	workers := make(chan struct{}, maxUDPWorkers)
+	// Only the SOCKS endpoint is bound to loopback. Share one outbound
+	// socket per address family for the lifetime of this association.
+	listen := func(network string) *net.UDPConn {
+		conn, err := net.ListenUDP(network, nil)
+		if err != nil {
+			return nil
+		}
+		context.AfterFunc(relayCtx, func() { conn.Close() })
+		go relayUDPResponses(relayCtx, conn, relay, client, &targets, workers, limit.download)
+		return conn
+	}
+	ipv4 := sync.OnceValue(func() *net.UDPConn { return listen("udp4") })
+	ipv6 := sync.OnceValue(func() *net.UDPConn { return listen("udp6") })
 	buffer := make([]byte, 65535)
 	for {
 		count, source, readErr := relay.ReadFromUDP(buffer)
 		if readErr != nil {
-			if relayCtx.Err() != nil {
-				return
-			}
+			return
+		}
+		if !source.IP.Equal(controlPeer.IP) || (client != nil && source.Port != client.Port) {
 			continue
 		}
-		packet := append([]byte(nil), buffer[:count]...)
+		host, port, data, err := unpackUDPRequest(buffer[:count])
+		if err != nil {
+			continue
+		}
 		if client == nil {
-			if !source.IP.Equal(controlPeer.IP) {
-				continue
-			}
-			if _, _, _, parseErr := unpackUDPRequest(packet); parseErr != nil {
-				continue
-			}
 			client = source
 		}
-		if source.IP.Equal(client.IP) && source.Port == client.Port {
-			select {
-			case workers <- struct{}{}:
-				go func() {
-					defer func() { <-workers }()
-					host, port, payload, parseErr := unpackUDPRequest(packet)
-					if parseErr != nil {
-						return
-					}
-					target, resolveErr := net.ResolveUDPAddr(
-						"udp4",
-						net.JoinHostPort(host, strconv.Itoa(port)),
-					)
-					if resolveErr != nil {
-						return
-					}
-					if err := limit.upload.consume(relayCtx, len(payload)); err != nil {
-						return
-					}
-					targets.Store(target.String(), struct{}{})
-					_, _ = relay.WriteToUDP(payload, target)
-				}()
-			default:
-			}
-			continue
+		select {
+		case workers <- struct{}{}:
+			payload := append([]byte(nil), data...)
+			go func() {
+				defer func() { <-workers }()
+				target, err := net.ResolveUDPAddr("udp", net.JoinHostPort(host, strconv.Itoa(port)))
+				if err != nil {
+					return
+				}
+				socket := ipv4
+				if target.IP.To4() == nil {
+					socket = ipv6
+				}
+				conn := socket()
+				if conn == nil || limit.upload.consume(relayCtx, len(payload)) != nil {
+					return
+				}
+				targets.Store(target.String(), struct{}{})
+				_, _ = conn.WriteToUDP(payload, target)
+			}()
+		default:
+		}
+	}
+}
+
+func relayUDPResponses(ctx context.Context, conn, relay *net.UDPConn, client *net.UDPAddr,
+	targets *sync.Map, workers chan struct{}, download *tokenBucket) {
+	buffer := make([]byte, 65535)
+	for {
+		count, source, err := conn.ReadFromUDP(buffer)
+		if err != nil {
+			return
 		}
 		if _, allowed := targets.Load(source.String()); !allowed {
 			continue
 		}
 		select {
 		case workers <- struct{}{}:
+			packet := append([]byte(nil), buffer[:count]...)
 			go func() {
 				defer func() { <-workers }()
-				if err := limit.download.consume(relayCtx, len(packet)); err != nil {
+				if err := download.consume(ctx, len(packet)); err != nil {
 					return
 				}
 				wrapped, packErr := packUDPResponse(source, packet)

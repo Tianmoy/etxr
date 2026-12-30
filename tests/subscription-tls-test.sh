@@ -16,7 +16,7 @@ EDGE="$ROOT/etxr.sh"
 "$EDGE" init --name master --role gateway \
   --domain master.example.com --address master.example.com \
   --nginx-mode disabled >/dev/null
-"$EDGE" user add --name alice \
+"$EDGE" user add --nodes '*' --name alice \
   --uuid 11111111-1111-4111-8111-111111111111 \
   --password TEST-PASSWORD >/dev/null
 "$EDGE" route add --name master --path /master-path \
@@ -69,6 +69,7 @@ jq -n '{
 }' >"$ETXR_CONTROL_DIR/reports/worker.json"
 
 "$EDGE" subscription alice >"$TMP/subscription.txt"
+grep -q '#master-XHTTP%20%232$' "$TMP/subscription.txt"
 worker_link="$(grep -F '#worker-XHTTP' "$TMP/subscription.txt")"
 [[ "$worker_link" == *'security=tls'* ]]
 [[ "$worker_link" != *'security=none'* ]]
@@ -86,14 +87,13 @@ clash="$ETXR_GENERATED/subscriptions/${token}.yaml"
 plain_file="$ETXR_GENERATED/subscriptions/${token}"
 [[ -s "$clash" ]]
 [[ -s "$plain_file" ]]
-# multi-route nodes emit route-named proxies so mihomo never sees duplicates
-grep -q 'name: "master-master-XHTTP"' "$clash"
-grep -q 'name: "master-master-b-XHTTP"' "$clash"
-grep -q 'name: "worker-XHTTP"' "$clash"
-# every proxy entry must start its own line (multi-source join regression)
-[[ "$(grep -cE '^  - \{name: "[^"]*", type: (vless|hysteria2)' "$clash")" -eq 3 ]]
-grep -q 'network: xhttp' "$clash"
-grep -q 'servername: "worker.example.com"' "$clash"
+sed -n 's/^  - {/{/p' "$clash" | jq -se '
+  (map(.name) == ["master-XHTTP","master-XHTTP #2","worker-XHTTP"]) and
+  all(.[]; .network == "xhttp" and .tls) and
+  .[2].servername == "worker.example.com"
+' >/dev/null
+[[ "$(grep -n 'DOMAIN,developer.apple.com,' "$clash" | cut -d: -f1)" -lt \
+   "$(grep -n 'DOMAIN-SUFFIX,apple.com,' "$clash" | cut -d: -f1)" ]]
 grep -q 'proxy-groups:' "$clash"
 grep -q 'name: 🚀 节点选择' "$clash"
 grep -q 'RULE-SET,cn_domain,DIRECT' "$clash"
@@ -107,4 +107,16 @@ grep -A 3 'name: 🌐 国外流量' "$clash" | grep -q '🚀 节点选择'
 [[ "$(grep -c '⚡ 自动测速' "$clash")" -eq 0 ]]
 [[ "$(grep -c 'name: GitHub' "$clash")" -eq 0 ]]
 
+"$EDGE" user nodes alice --nodes "" >/dev/null
+"$EDGE" render >/dev/null
+grep -q 'MATCH,REJECT' "$clash"
+if "$EDGE" client alice --route master >/dev/null 2>&1; then
+  echo "closed node still exported" >&2
+  exit 1
+fi
+"$EDGE" user nodes alice --nodes worker/xhttp/master >/dev/null
+if "$EDGE" client alice --route master >/dev/null 2>&1; then
+  echo "same path on another machine still exported" >&2
+  exit 1
+fi
 echo "subscription-tls-test: PASS"

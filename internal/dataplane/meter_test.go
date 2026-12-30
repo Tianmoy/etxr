@@ -18,23 +18,26 @@ func TestScrapeUsageAggregatesAndResets(t *testing.T) {
 	state := map[string]interface{}{
 		"users": []map[string]interface{}{{
 			"name": "alice", "uuid": "uuid-1", "usage_epoch": "epoch-1",
+		}, {
+			"name": "relay", "uuid": "uuid-2", "usage_epoch": "epoch-1",
 		}},
 		"data_plane": map[string]interface{}{"xray_api_port": 19191},
 	}
 	writeTestJSON(t, statePath, state)
 
-	calls := 0
-	query := func(_ context.Context, binary string, port int) (map[string]int64, bool) {
-		calls++
+	const up = "user>>>alice@hk>>>traffic>>>uplink"
+	const down = "user>>>alice@hy2>>>traffic>>>downlink"
+	const other = "user>>>relay@hy2>>>traffic>>>uplink"
+	values := map[string]int64{
+		up: 1000, down: 2000, other: 500,
+		"user>>>alice@hk>>>traffic>>>invalid": 500,
+	}
+	start := int64(100)
+	query := func(_ context.Context, binary string, port int) (statsSnapshot, error) {
 		if binary != "fake-xray" || port != 19191 {
 			t.Fatalf("unexpected query %q port %d", binary, port)
 		}
-		return map[string]int64{
-			"user>>>alice@hk>>>traffic>>>uplink":     1000,
-			"user>>>alice@hy2>>>traffic>>>downlink":  2000,
-			"user>>>relay@worker>>>traffic>>>uplink": 9999,
-			"user>>>alice@hk>>>traffic>>>invalid":    500,
-		}, true
+		return statsSnapshot{counters: values, startedAfter: start - 1, startedBy: start}, nil
 	}
 	options := MeterOptions{
 		StatePath: statePath,
@@ -43,11 +46,16 @@ func TestScrapeUsageAggregatesAndResets(t *testing.T) {
 		Interval:  time.Second,
 		Once:      true,
 	}
-	if err := scrapeUsage(context.Background(), options, query); err != nil {
-		t.Fatal(err)
+	scrape := func() usageLedger {
+		t.Helper()
+		if err := scrapeUsage(context.Background(), options, query); err != nil {
+			t.Fatal(err)
+		}
+		return readTestLedger(t, usagePath)
 	}
-	ledger := readTestLedger(t, usagePath)
-	if calls != 1 || ledger.Users["alice"].Uplink != 1000 ||
+	scrape()
+	ledger := scrape()
+	if ledger.Users["alice"].Uplink != 1000 ||
 		ledger.Users["alice"].Downlink != 2000 {
 		t.Fatalf("unexpected ledger: %#v", ledger)
 	}
@@ -56,24 +64,41 @@ func TestScrapeUsageAggregatesAndResets(t *testing.T) {
 	if !exists || monthly.Uplink != 1000 || monthly.Downlink != 2000 {
 		t.Fatalf("unexpected monthly bucket %q: %#v", month, ledger.Users["alice"].Monthly)
 	}
-	if _, exists := ledger.Users["relay"]; exists {
-		t.Fatal("relay identity was included")
+	if ledger.Users["relay"].Uplink != 500 {
+		t.Fatal("ordinary user named relay was not counted")
+	}
+	values[up], values[down] = 1050, 10
+	values["user>>>alice@hy2>>>traffic>>>uplink"] = 30
+	if got := scrape().Users["alice"]; got.Uplink != 1080 || got.Downlink != 2010 {
+		t.Fatalf("incorrect per-counter deltas: %#v", got)
+	}
+	start += 60
+	values[up] = 2000
+	if got := scrape().Users["alice"]; got.Uplink != 3110 || got.Downlink != 2020 {
+		t.Fatalf("new Xray instance reused old baselines: %#v", got)
 	}
 
 	state["users"].([]map[string]interface{})[0]["usage_epoch"] = "epoch-2"
 	writeTestJSON(t, statePath, state)
-	if err := scrapeUsage(context.Background(), options, query); err != nil {
-		t.Fatal(err)
+	values[up], values[other] = 2300, 600
+	reset := scrape()
+	if got := reset.Users["alice"]; got.UsageEpoch != "epoch-2" ||
+		got.Uplink != 0 || got.Downlink != 0 || len(got.Monthly) != 0 {
+		t.Fatalf("new epoch inherited traffic: %#v", got)
 	}
-	reset := readTestLedger(t, usagePath)
-	if reset.Users["alice"].UsageEpoch != "epoch-2" ||
-		reset.Users["alice"].Uplink != 1000 ||
-		reset.Users["alice"].Downlink != 2000 {
-		t.Fatalf("usage epoch did not reset: %#v", reset.Users["alice"])
+	if got := reset.Users["relay"].Uplink; got != 1100 {
+		t.Fatalf("reset affected another user: %d", got)
 	}
-	if resetMonthly, exists := reset.Users["alice"].Monthly[month]; !exists ||
-		resetMonthly.Uplink != 1000 || resetMonthly.Downlink != 2000 {
-		t.Fatalf("usage epoch did not reset monthly: %#v", reset.Users["alice"].Monthly)
+	values[up], values[down] = 2305, 20
+	if got := scrape().Users["alice"]; got.Uplink != 5 || got.Downlink != 10 ||
+		got.Monthly[month] != (usageMonthEntry{Uplink: 5, Downlink: 10}) {
+		t.Fatalf("wrong new epoch delta: %#v", got)
+	}
+	state["users"].([]map[string]interface{})[0]["uuid"] = "uuid-3"
+	writeTestJSON(t, statePath, state)
+	values[up]++
+	if got := scrape().Users["alice"]; got.UUID != "uuid-3" || got.Uplink != 0 || got.Downlink != 0 {
+		t.Fatalf("replacement user inherited traffic: %#v", got)
 	}
 }
 
@@ -109,21 +134,60 @@ func TestScrapeUsagePreservesLedgerWhenXrayFails(t *testing.T) {
 		},
 	})
 	options := MeterOptions{
-		StatePath: statePath, UsagePath: usagePath, XrayBin: "missing",
+		StatePath: statePath, UsagePath: usagePath, XrayBin: filepath.Join(directory, "missing"),
 		Interval: time.Second, Once: true,
 	}
-	if err := scrapeUsage(
-		context.Background(),
-		options,
-		func(context.Context, string, int) (map[string]int64, bool) {
-			return nil, false
-		},
-	); err != nil {
-		t.Fatal(err)
+	if err := RunMeter(context.Background(), options); err == nil {
+		t.Fatal("one-shot meter succeeded after failed query")
 	}
 	ledger := readTestLedger(t, usagePath)
-	if ledger.Users["alice"].Uplink != 12 || ledger.Users["alice"].Downlink != 34 {
+	if ledger.UpdatedAt != 0 || ledger.Raw["xray"]["old"] != 1 ||
+		ledger.Users["alice"].Uplink != 12 || ledger.Users["alice"].Downlink != 34 {
 		t.Fatalf("counters changed after failed query: %#v", ledger.Users["alice"])
+	}
+}
+
+func TestScrapeUsageRetriesUncommittedDelta(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	opts := MeterOptions{StatePath: filepath.Join(dir, "state.json"), UsagePath: filepath.Join(dir, "usage.json")}
+	writeTestJSON(t, opts.StatePath, stateFile{Users: []stateUser{{Name: "alice", UUID: "id"}}})
+	const name = "user>>>alice@hk>>>traffic>>>uplink"
+	count := int64(10)
+	query := func(context.Context, string, int) (statsSnapshot, error) {
+		return statsSnapshot{counters: map[string]int64{name: count}}, nil
+	}
+	ctx := context.Background()
+	if err := scrapeUsage(ctx, opts, query); err != nil {
+		t.Fatal(err)
+	}
+	count = 30
+	// Prevent the atomic rename after the ledger has been read.
+	backup := filepath.Join(dir, "previous")
+	err := scrapeUsage(ctx, opts, func(ctx context.Context, bin string, port int) (statsSnapshot, error) {
+		if err := os.Rename(opts.UsagePath, backup); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(opts.UsagePath, 0700); err != nil {
+			t.Fatal(err)
+		}
+		return query(ctx, bin, port)
+	})
+	if err == nil {
+		t.Fatal("commit unexpectedly succeeded")
+	}
+	if err := os.Remove(opts.UsagePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(backup, opts.UsagePath); err != nil {
+		t.Fatal(err)
+	}
+	count = 45
+	if err := scrapeUsage(ctx, opts, query); err != nil {
+		t.Fatal(err)
+	}
+	if got := readTestLedger(t, opts.UsagePath); got.Users["alice"].Uplink != 45 || got.Raw["xray"][name] != 45 {
+		t.Fatalf("incorrect retry: %#v", got)
 	}
 }
 

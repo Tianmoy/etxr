@@ -25,7 +25,7 @@ jobs:
       - name: Install test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y jq python3-aiohttp shellcheck
+          sudo apt-get install -y jq python3-aiohttp python3-yaml shellcheck
       - name: Validate tag and sources
         shell: bash
         env:
@@ -42,6 +42,9 @@ jobs:
           python3 tests/static-test.py
           python3 tests/menu-smoke-test.py
           bash tests/health-check-test.sh
+          bash tests/xray-update-test.sh
+          bash tests/control-publish-test.sh
+          bash tests/mihomo-test.sh
           tests/public-ip-test.sh
           tests/xray-checksum-test.sh
           tests/self-update-test.sh

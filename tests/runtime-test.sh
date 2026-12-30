@@ -141,9 +141,24 @@ EDGE="$ROOT/etxr.sh"
 "$EDGE" init --name hk --role gateway --domain hk.example.com \
   --address hk.example.com --nginx-mode standalone \
   --cert "$TMP/cert.pem" --key "$TMP/key.pem"
-"$EDGE" user add --name alice \
+"$EDGE" user add --nodes '*' --name alice \
   --uuid 11111111-1111-4111-8111-111111111111 --password HY2PASS >/dev/null
 "$EDGE" user limit alice --up-mbps 5 --down-mbps 20
+if "$EDGE" user add --name Alice --nodes '*' >/dev/null 2>&1 ||
+   "$EDGE" user add --name duplicate --nodes '*' \
+     --uuid 11111111-1111-4111-8111-111111111111 >/dev/null 2>&1; then
+  echo "duplicate Xray identity accepted" >&2
+  exit 1
+fi
+if "$EDGE" exit add --name broken --address invalid.example.com --port 443 \
+   --transport reality --path /test --server-name invalid.example.com \
+   --uuid 22222222-2222-4222-8222-222222222222 \
+   --public-key AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA --short-id abc \
+   >"$TMP/invalid-reality.log" 2>&1; then
+  echo "odd-length Reality short ID accepted" >&2
+  exit 1
+fi
+grep -q 'Short ID' "$TMP/invalid-reality.log"
 "$EDGE" exit add --name tw --address tw.example.com --port 443 \
   --transport tls --server-name tw.example.com --host tw.example.com \
   --path /relay-tw --uuid 22222222-2222-4222-8222-222222222222 \
@@ -292,7 +307,7 @@ export ETXR_GENERATED="$TMP/shared-generated"
   --snippet /www/server/panel/vhost/nginx/extension/hk.example.com/etxr.conf \
   --cert "$TMP/cert.pem" --key "$TMP/key.pem" \
   --nginx-shared-tcp443 true --nginx-https-listen-port 8443
-"$EDGE" user add --name alice \
+"$EDGE" user add --nodes '*' --name alice \
   --uuid 11111111-1111-4111-8111-111111111111 --password HY2PASS >/dev/null
 "$EDGE" route add --name hk --path /entry-hk --port 18001 --target direct
 "$EDGE" reality add --name reality --port 443 --listen-port 18443 \
@@ -357,6 +372,7 @@ cat >"$FAULT_BIN/chown" <<'EOF'
 exit 0
 EOF
 chmod 755 "$FAULT_BIN/systemctl" "$FAULT_BIN/chown"
+ln -s /bin/true "$FAULT_BIN/ufw"
 FAULT_PRELOAD_ENV=()
 if (( EUID != 0 )); then
   need gcc
@@ -383,6 +399,9 @@ FAULT_ENV=(
   "ETXR_RUNTIME=$FAULT"
   "ETXR_GENERATED=$FAULT/generated"
   "ETXR_SUBSCRIPTIONS=$FAULT_SUBS"
+  "ETXR_USAGE_FILE=$FAULT/usage.json"
+  "ETXR_CONTROL_HELPER=$FAULT/control.py"
+  "ETXR_DATAPLANE_BIN=$FAULT/etxr-dataplane"
   "ETXR_SYSTEMD_UNIT_DIR=$FAULT_UNITS"
   "ETXR_WAIT_IP_HELPER=$FAULT/wait-ip"
   "XRAY_BIN=$XRAY"
@@ -392,7 +411,7 @@ env "${FAULT_ENV[@]}" "$EDGE" init --name rollback --role gateway \
   --domain rollback.example.com --address rollback.example.com \
   --nginx-mode disabled --xray-config "$FAULT_LIVE/xray.json" \
   --sing-box-config "$FAULT_LIVE/sing-box.json" >/dev/null
-env "${FAULT_ENV[@]}" "$EDGE" user add --name rollback-user \
+env "${FAULT_ENV[@]}" "$EDGE" user add --nodes '*' --name rollback-user \
   --uuid 55555555-5555-4555-8555-555555555555 --password ROLLBACK >/dev/null
 env "${FAULT_ENV[@]}" "$EDGE" route add --name rollback-route \
   --path /rollback --port 18101 --target direct >/dev/null
@@ -401,8 +420,12 @@ if env "${FAULT_ENV[@]}" \
    "ETXR_TEST_XRAY_FAILED=$FAULT/xray-restart-failed" \
    "${FAULT_PRELOAD_ENV[@]}" \
    "PATH=$FAULT_BIN:$PATH" \
-   "$EDGE" apply >/dev/null 2>&1; then
+   "$EDGE" apply >"$FAULT/apply.log" 2>&1; then
   echo "apply unexpectedly succeeded after injected Xray restart failure" >&2
+  exit 1
+fi
+if [[ ! -f "$FAULT/xray-restart-failed" ]] || ! grep -q 'Xray 服务重启失败' "$FAULT/apply.log"; then
+  cat "$FAULT/apply.log" >&2
   exit 1
 fi
 grep -q '^old xray$' "$FAULT_LIVE/xray.json"
@@ -422,18 +445,18 @@ grep -q '^old unit$' "$FAULT_UNITS/etxr-xray.service"
 )' "$TMP/generated/limits.json" >/dev/null
 "$JQ" -e '.outbounds[] | select(
   .tag == "limit-socks-alice" and
-  .settings.servers[0].address == "127.0.0.1" and
-  .settings.servers[0].port == 18181
+  .settings.address == "127.0.0.1" and
+  .settings.port == 18181
 )' "$TMP/generated/xray.json" >/dev/null
 "$JQ" -e '.outbounds[] | select(
   .tag == "exit-socks-tw" and
   .protocol == "socks" and
-  .settings.servers[0].address == "127.0.0.1" and
-  .settings.servers[0].port == 1080 and
-  .settings.servers[0].users == [{"user":"proxy-user","pass":"proxy-pass"}]
+  .settings.address == "127.0.0.1" and
+  .settings.port == 1080 and
+  .settings.user == "proxy-user" and .settings.pass == "proxy-pass"
 )' "$TMP/generated/xray.json" >/dev/null
 "$JQ" -e '.outbounds[] | select(
-  .tag == "limit-exit-alice-socks-tw" and
+  .tag == "limit-exit-alice:socks-tw" and
   .protocol == "socks" and
   .streamSettings.sockopt.dialerProxy == "limit-socks-alice"
 )' "$TMP/generated/xray.json" >/dev/null
@@ -701,26 +724,25 @@ grep -Fq 'proxy_pass http://127.0.0.1:18180/;' "$TMP/generated/nginx-paths.conf"
   .node_id == "b1" and
   (.version | test("^[0-9a-f]{64}$")) and
   (.users | map(.name) | index("alice") != null)
-' "$TMP/control/nodes/b1.json" >/dev/null
+' "$TMP/generated/control/nodes/b1.json" >/dev/null
 "$JQ" -e '.xray.exits[] | select(
   .name == "b1" and
   .address == "b1.example.com" and .port == 30001 and
-  .backup_address == "10.100.0.11" and .backup_port == 19000 and
-  .connection_preference == "public-primary"
+  .backup_address == "10.100.0.11" and .backup_port == 19000
 )' "$TMP/state.json" >/dev/null
 "$JQ" -e '.routing.balancers[] | select(.tag == "failover-b1")' \
   "$TMP/generated/xray.json" >/dev/null
-"$JQ" -e '.routing.balancers[] | select(.tag == "limit-failover-alice-b1")' \
+"$JQ" -e '.routing.balancers[] | select(.tag == "limit-failover-alice:b1")' \
   "$TMP/generated/xray.json" >/dev/null
 "$JQ" -e '.outbounds[] | select(
-  .tag == "exit-b1-primary" and
-  .settings.vnext[0].address == "b1.example.com" and
+  .tag == "exit-b1:primary" and
+  .settings.address == "b1.example.com" and
   .streamSettings.network == "raw"
 )' "$TMP/generated/xray.json" >/dev/null
 "$JQ" -e '.outbounds[] | select(
-  .tag == "exit-b1-backup" and .settings.vnext[0].address == "10.100.0.11"
+  .tag == "exit-b1:backup" and .settings.address == "10.100.0.11"
 )' "$TMP/generated/xray.json" >/dev/null
-"$JQ" -e '.observatory.subjectSelector | index("exit-b1-primary") != null' \
+"$JQ" -e '.observatory.subjectSelector | index("exit-b1:primary") != null' \
   "$TMP/generated/xray.json" >/dev/null
 
 # A worker without a public relay uses EasyTier only.
@@ -729,6 +751,7 @@ grep -Fq 'proxy_pass http://127.0.0.1:18180/;' "$TMP/generated/nginx-paths.conf"
 B2_PAIR_ID="$(tr -d '\r\n' <"$TMP/pairs/b2.id")"
 "$EDGE" pair decode "$B2_PAIR_ID" |
   "$JQ" -e '
+    .relay.flow == "" and .relay.encryption == "none" and
     (.direct.xhttp.path | test("^/[0-9a-f]{24}$")) and
     (.direct.reality.path | test("^/[0-9a-f]{24}$")) and
     (.direct.xhttp.path | startswith("/b2-") | not) and
@@ -737,8 +760,7 @@ B2_PAIR_ID="$(tr -d '\r\n' <"$TMP/pairs/b2.id")"
 "$JQ" -e '.xray.exits[] | select(
   .name == "b2" and
   .address == "10.100.0.12" and .port == 19001 and
-  .backup_address == "" and
-  .connection_preference == "easytier-only"
+  .backup_address == "" and .flow == "" and .encryption == "none"
 )' "$TMP/state.json" >/dev/null
 "$JQ" -e '.xray.routes[] | select(
   .name == "b2" and (.path | test("^/[0-9a-f]{24}$"))
@@ -851,7 +873,7 @@ grep -Fq '#b1-Hysteria2' "$TMP/master-central-subscription.txt"
 "$EDGE" user nodes xonly \
   --nodes b1/xhttp/b1-xhttp,b1/reality/direct,b1/hy2 >/dev/null
 "$EDGE" render >/dev/null
-"$JQ" -c '{users, domain_audit}' "$TMP/control/nodes/b1.json" |
+"$JQ" -c '{users, domain_audit}' "$TMP/generated/control/nodes/b1.json" |
   ETXR_STATE="$WORKER/state.json" ETXR_RUNTIME="$WORKER" \
   ETXR_GENERATED="$WORKER/generated" \
   ETXR_SUBSCRIPTIONS="$WORKER/subscriptions" \
@@ -1049,7 +1071,7 @@ for i in $(seq 1 12); do
   ETXR_GENERATED="$CONCURRENT/generated" \
   ETXR_SUBSCRIPTIONS="$CONCURRENT/subscriptions" \
   XRAY_BIN="$XRAY" SING_BOX_BIN="$SING_BOX" \
-    "$EDGE" user add --name "concurrent-$i" \
+    "$EDGE" user add --nodes '*' --name "concurrent-$i" \
       --uuid "44444444-4444-4444-8444-$(printf '%012d' "$i")" \
       --password "PASS-$i" >/dev/null 2>&1 &
   concurrent_pids+=("$!")

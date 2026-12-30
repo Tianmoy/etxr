@@ -1,4 +1,4 @@
-# ETXR v0.17.6
+# ETXR v0.18.0
 
 ETXR 是面向 Debian 12 空白系统的一站式中文菜单脚本，用一份脚本安装主服务器或任意数量的从服务器。它管理 Xray、sing-box、EasyTier、订阅和用户配置，并可复用宝塔 nginx 的 TCP 443。
 
@@ -6,7 +6,7 @@ ETXR 是面向 Debian 12 空白系统的一站式中文菜单脚本，用一份�
 
 - 主服务器：VLESS + XHTTP + nginx TLS，可选 Reality + XHTTP、Hysteria2；HY2 可用 UDP 443 与网站的 TCP 443 共存。
 - 从服务器：粘贴 Pair ID 后在本机选择 XHTTP + TLS、Reality + XHTTP、Hysteria2；TCP/UDP 443 均可共用。
-- 主从中继：VLESS Encryption + Vision + RAW。
+- 公网中继使用 VLESS Encryption + Vision + RAW；仅走 EasyTier 加密私网时，默认使用不启用 Vision 的 VLESS RAW。
 - 公网中继可用时优先直连，探测失败后回退 EasyTier。
 - 没有公网端口的从服务器只使用 EasyTier。
 - 从服务器开机时先等待 EasyTier 私网地址建立，再启动绑定私网地址的 Xray 中继。
@@ -42,6 +42,9 @@ flowchart LR
 ## 使用范围
 
 - 系统：Debian 12，使用 root 运行。
+- 生成和应用的配置面向 [Xray-core v26.12.22](https://github.com/XTLS/Xray-core/releases/tag/v26.12.22) 及以上版本。应用前检查核心版本和配置；未经验证的旧核心可能忽略阻断规则。
+- 升级前备份状态、运行配置、脚本、核心、Go 数据面和服务文件。先在隔离环境验证整套配置。若新版核心不接受现有运行配置，单独更新核心会停止，需在维护窗口成套切换；回退时一并还原对应版本及配置。
+- 主从使用同一版本。缺少用户列表的未使用 Pair ID 必须从主服务器重新签发。下方安装命令只取已发布版本，不会安装未发布的工作区代码。
 - 推荐从重装后的空白系统开始。
 - 脚本只读取 `/etc/etxr` 和 `/var/lib/etxr`，不导入历史项目目录或旧状态。
 - 检测到宝塔时复用 `/www/server/nginx/sbin/nginx`，不会安装第二套 nginx。
@@ -263,7 +266,7 @@ Pair ID 包含 EasyTier 网络密钥、控制令牌和当前用户配置，默�
 主服务器每个从节点都有独立的 64 位十六进制控制令牌。工作流程如下：
 
 1. 从服务器 `etxr-agent` 主动连接主服务器随机 WSS 地址。
-2. 主服务器用户列表变化时，`etxr-control` 通过现有连接发送版本通知。
+2. 主服务器应用成功并发布目标版本后，`etxr-control` 通过现有连接发送版本通知。`render`、`validate`、`control status` 不发布目标版本。
 3. 从服务器使用 Bearer 令牌通过 HTTPS 拉取只属于本节点的用户列表。
 4. 控制配置使用 HMAC-SHA256 签名；Pair ID 使用主服务器 Ed25519 签名，并在从服务器加入时核对指纹。
 5. 从服务器验证签名后原子生成并检查 Xray/sing-box 配置，再重启相关服务。
@@ -273,7 +276,7 @@ Pair ID 包含 EasyTier 网络密钥、控制令牌和当前用户配置，默�
 
 Pair ID 是签名并压缩的配置载体，不是加密容器。加入时会先核对 Ed25519 签名和主服务器指纹，再解压并检查大小和 30 分钟有效期；任何拿到 Pair ID 的人仍可读取其中字段，因此只应通过私密渠道传递。
 
-在“主从节点管理”中选择 `6. 查看配置下发状态`，可查看每台从服务器的目标版本、已应用版本、状态和最后回报。命令行也可执行：
+从服务器回报的订阅入口校验失败时，主服务器保留上次有效入口。用“一键检查”或下列命令查看目标版本、已应用版本、状态和最后回报：
 
 ```bash
 etxr control status
@@ -310,7 +313,8 @@ https://DOMAIN/SHA1_PREFIX/SUBSCRIPTION_TOKEN
 - `SUBSCRIPTION_TOKEN`：40 位随机十六进制令牌。
 - 不使用固定订阅目录。
 - 从服务器通过现有 WSS/HTTPS 控制通道回报公开入口参数，订阅始终在主服务器生成和读取。
-- 节点名称不包含域名，格式为 `入口机器-XHTTP`、`入口机器-出口机器-XHTTP`、`入口机器-Reality-XHTTP` 或 `入口机器-Hysteria2`。
+- 节点名称不包含域名，格式为 `入口机器-协议` 或 `入口机器-出口机器-协议`，重名时追加 ` #2` 等编号。
+- Clash 订阅地址在普通地址后加 `.yaml`，验证基线为 [Mihomo v1.19.36](https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.36)，不保证传统 Clash 可用。支持导出普通及加密 XHTTP、Reality 和 Hysteria2。XHTTP 公信证书使用系统验证；需要固定时，Mihomo 使用首个叶证书指纹。没有获授权的节点时订阅规则为 `MATCH,REJECT`。
 
 包含订阅令牌和控制 Path 的 nginx 扩展配置使用 `0600`；订阅正文使用 `root:nginx-worker-group 0640`，只允许 Nginx worker 读取。
 
@@ -318,7 +322,9 @@ https://DOMAIN/SHA1_PREFIX/SUBSCRIPTION_TOKEN
 
 新增用户时，菜单会列出主服务器入口、经主服务器转发的出口以及在线从服务器的独立入口，并要求按编号选择该用户可用的节点。未选中的 XHTTP、Reality 和 Hysteria2 节点都不会把该用户写入运行配置或订阅。已有用户可随时在菜单 `4` 中开启、关闭或清空节点，修改会通过控制通道自动下发到从服务器。只有选中至少一个 Hysteria2 节点时才会询问 Hysteria2 登录密码。
 
-从旧版本升级且尚未包含 `enabled_nodes` 字段的用户按“全部节点”兼容；新建用户不会因为以后增加从服务器或协议入口而自动获得新节点权限。
+命令行新增用户必须用 `--nodes 'hk/xhttp/hk,tw/hy2'` 指定节点，或用 `--routes 'hk,tw'` 指定本机 XHTTP 线路。只有明确使用 `--nodes '*'` 才会自动授权将来的节点；配对时会为通配授权用户准备从机可能启用的 HY2 凭据。已有用户用 `etxr user nodes USER --nodes ''` 关闭全部节点。命令行编辑后执行 `etxr apply` 生效。
+
+存在到期用户时，每台节点通过 `etxr-expiry.timer` 每分钟检查已应用状态的下一次到期时间。到期后重新应用配置，可能短暂中断现有连接。若状态文件有未应用的编辑，任务会停止并报错，用户的运行权限可能延迟失效；请检查 `journalctl -u etxr-expiry.service` 并处理后重新应用。
 
 限速桶按入口节点分别执行：同一用户同时连接主服务器和从服务器时，两台机器各自应用该上限；用量显示则会汇总整个主从集群。
 
@@ -348,7 +354,7 @@ Hysteria2 协议设置里的总上传/下载 Mbps 仍是整条共享 HY2 入站�
 
 不会保存完整 URL、URL 查询参数、HTTP 请求内容、DNS 报文或客户端 IP。
 默认保留 30 天，每用户每台节点最多保留 500 个域名；菜单可设置为 1～365 天和
-10～5000 个。停止统计后不再记录新连接，已有历史保留到过期或手动清空。
+10～5000 个。停止统计后不再记录新连接，查询会过滤过期域名。停止期间不会定时清理磁盘上的历史文件。
 清空操作会更新独立的域名统计代次并自动下发到所有从服务器，不影响累计流量。
 
 受 ECH、直接连接 IP、未被 Xray 嗅探的协议以及域名复用影响，这项数据用于了解
@@ -478,7 +484,10 @@ go test ./...
 go vet ./...
 go test -race ./...
 python3 tests/static-test.py
-JQ=tools/jq tests/runtime-test.sh
+JQ=jq tests/runtime-test.sh
+bash tests/xray-update-test.sh
+bash tests/control-publish-test.sh
+bash tests/mihomo-test.sh  # Linux amd64，Python 3.11+ 和 PyYAML；可设置 MIHOMO_FULL_CHECK=1 联网检查完整规则
 python3 tests/control-e2e-test.py
 python3 tests/data-plane-test.py
 python3 tests/menu-smoke-test.py
@@ -504,7 +513,7 @@ checksums.txt
 
 脚本先校验 SHA-256 和二进制内置版本，再通过同目录临时文件原子替换；旧二进制保存在 `/etc/etxr/backups/dataplane-binary/`，失败时自动恢复。镜像站可将 `ETXR_DOWNLOAD_BASE` 设置为包含两个数据面二进制和 `checksums.txt` 的 HTTPS 目录。
 
-推送 `v0.17.6` 形式的 Git 标签后，GitHub Actions 会运行完整测试、交叉编译两个 Linux 架构并创建 Release。构建使用 `CGO_ENABLED=0`，目标机不需要额外运行库。
+推送与脚本版本一致的 `vX.Y.Z` 标签后，GitHub Actions 会运行测试、交叉编译两个 Linux 架构并创建 Release。构建使用 `CGO_ENABLED=0`，目标机不需要额外运行库。
 
 ## 许可证
 

@@ -2,7 +2,8 @@
 set -Eeuo pipefail
 umask 077
 
-VERSION="0.17.17"
+VERSION="0.18.0"
+XHTTP_XMUX='{"maxConcurrency":"16-32","cMaxReuseTimes":"64-128","hMaxRequestTimes":"800-900"}'
 ETXR_REPOSITORY="${ETXR_REPOSITORY:-Tianmoy/etxr}"
 ETXR_RELEASE_API="${ETXR_RELEASE_API:-https://api.github.com/repos/${ETXR_REPOSITORY}/releases/latest}"
 
@@ -938,30 +939,31 @@ ensure_control_state() {
     .control = ((.control // {}) + {
       enabled: true,
       base_path: $base_path,
-      listen: "127.0.0.1",
       port: $port
     })
   ' --arg base_path "$base_path" --argjson port "$CONTROL_PORT"
 }
 
 control_base_url() {
-  printf 'https://%s%s' \
-    "$(jq -r '.node.domain' "$STATE_FILE")" \
-    "$(jq -r '.control.base_path' "$STATE_FILE")"
+  jq -r '
+    "https://" + .node.domain +
+    (if .nginx.tls_port == 443 then "" else ":" + (.nginx.tls_port | tostring) end) +
+    .control.base_path
+  ' "$STATE_FILE"
 }
 
 render_control_desired() {
-  require_state
+  local target="$1" names name base version issued_at generated
   [[ "$(jq -r '.control.enabled // false' "$STATE_FILE")" == "true" ]] ||
     return 0
-  local node name token base version output issued_at
-  mkdir -p "$CONTROL_DIR/nodes" "$CONTROL_DIR/reports"
-  chmod 700 "$CONTROL_DIR" "$CONTROL_DIR/nodes" "$CONTROL_DIR/reports"
-  while IFS= read -r node; do
-    [[ -n "$node" ]] || continue
-    name="$(jq -r '.name' <<<"$node")"
-    token="$(jq -r '.control_token // ""' <<<"$node")"
-    [[ -n "$token" ]] || continue
+  mkdir -p "$target" || return 1
+  find "$target" -maxdepth 1 -type f -name '*.json' -delete || return 1
+  names="$(jq -r '.paired_nodes[]? | select((.control_token // "") != "") | .name' "$STATE_FILE")" || return 1
+  issued_at="$(date +%s)" || return 1
+  generated="$(date -u +%FT%TZ)" || return 1
+  while IFS= read -r name; do
+    [[ -n "$name" ]] || continue
+    valid_name "$name" || return 1
     base="$(jq -c --arg node "$name" '{
       node_id: $node,
       users: .users,
@@ -970,30 +972,49 @@ render_control_desired() {
         retention_days: (.domain_audit.retention_days // 30),
         max_domains_per_user: (.domain_audit.max_domains_per_user // 500)
       }
-    }' "$STATE_FILE")"
-    version="$(printf '%s' "$base" | sha256sum | awk '{print $1}')"
-    issued_at="$(date +%s)"
-    output="$(jq -n -c \
-      --arg node "$name" --arg version "$version" \
-      --arg generated "$(date -u +%FT%TZ)" \
-      --argjson issued_at "$issued_at" \
-      --argjson users "$(jq '.users' "$STATE_FILE")" \
-      --argjson domain_audit "$(jq '{
-        enabled: (.domain_audit.enabled // false),
-        retention_days: (.domain_audit.retention_days // 30),
-        max_domains_per_user: (.domain_audit.max_domains_per_user // 500)
-      }' "$STATE_FILE")" '
-      {
-        node_id: $node,
+    }' "$STATE_FILE")" || return 1
+    version="$(printf '%s' "$base" | sha256sum | awk '{print $1}')" || return 1
+    jq -c --arg version "$version" --arg generated "$generated" \
+      --argjson issued_at "$issued_at" '
+      . + {
         version: $version,
         issued_at: $issued_at,
-        generated_at: $generated,
-        users: $users,
-        domain_audit: $domain_audit
+        generated_at: $generated
       }
-    ')"
-    printf '%s\n' "$output" | atomic_write "$CONTROL_DIR/nodes/${name}.json"
-  done < <(jq -c '(.paired_nodes // [])[]' "$STATE_FILE")
+    ' <<<"$base" >"$target/$name.json" || return 1
+  done <<<"$names"
+}
+
+publish_control_desired() {
+  local staging
+  mkdir -p "$CONTROL_DIR/reports" || return 1
+  chmod 700 "$CONTROL_DIR" "$CONTROL_DIR/reports" || return 1
+  staging="$(mktemp -d "$CONTROL_DIR/.nodes.XXXXXX")" || return 1
+  # Hub reads without the state lock. Switch the whole generation in one
+  # rename on the live filesystem, including removals and the empty set.
+  if ! cp -a "$GENERATED_DIR/control/nodes/." "$staging/" ||
+     ! python3 - "$staging" "$CONTROL_DIR/nodes" <<'PY'
+import ctypes
+import os
+import sys
+
+staged, live = sys.argv[1:]
+if not os.path.exists(live):
+    os.rename(staged, live)
+else:
+    if not os.path.isdir(live) or os.path.islink(live):
+        raise NotADirectoryError(live)
+    renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+    AT_FDCWD, RENAME_EXCHANGE = -100, 2
+    if renameat2(AT_FDCWD, os.fsencode(staged), AT_FDCWD, os.fsencode(live), RENAME_EXCHANGE):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+PY
+  then
+    rm -rf "$staging"
+    return 1
+  fi
+  rm -rf "$staging" || warn "旧控制配置清理失败：$staging"
 }
 
 normalize_path() {
@@ -1005,6 +1026,8 @@ normalize_path() {
 }
 
 valid_name() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; }
+valid_reality_id() { [[ "$1" =~ ^([0-9a-fA-F]{2}){1,8}$ ]]; }
+valid_reality_key() { [[ "$1" =~ ^[A-Za-z0-9_-]{43}$ ]]; }
 valid_port() { [[ "$1" =~ ^[0-9]+$ ]] && (( "$1" >= 1 && "$1" <= 65535 )); }
 valid_ipv4() {
   local value="$1" octet
@@ -1143,7 +1166,8 @@ EOF
     die "Invalid nginx stream path"
   [[ -z "$stream_loader_path" ]] || valid_absolute_path "$stream_loader_path" ||
     die "Invalid nginx stream loader path"
-  valid_absolute_path "$xray_config" || die "Invalid Xray config path"
+  valid_absolute_path "$xray_config" && [[ "$xray_config" == *.json ]] ||
+    die "Xray 配置必须使用绝对路径和 .json 扩展名"
   valid_absolute_path "$sing_config" || die "Invalid sing-box config path"
   [[ "$nginx_mode" != "snippet" || -n "$snippet" ]] ||
     die "--snippet is required in snippet mode"
@@ -1173,6 +1197,7 @@ EOF
     --arg xray_config "$xray_config" \
     --arg sing_config "$sing_config" \
     --arg control_path "$control_path" \
+    --argjson control_port "$CONTROL_PORT" \
     --arg tls_pin "$tls_pin" \
     --arg stream_path "$stream_path" \
     --arg stream_loader_path "$stream_loader_path" \
@@ -1244,8 +1269,7 @@ EOF
       control: {
         enabled: ($role != "exit"),
         base_path: $control_path,
-        listen: "127.0.0.1",
-        port: 18180,
+        port: $control_port,
         agent: {enabled: false}
       },
       data_plane: {
@@ -1260,8 +1284,7 @@ EOF
         max_domains_per_user: 500
       },
       subscription: {
-        enabled: ($role != "exit"),
-        base_path: ""
+        enabled: ($role != "exit")
       },
       users: []
     }' | atomic_write "$STATE_FILE"
@@ -1276,7 +1299,7 @@ enabled_nodes_json() {
     printf '["*"]'
     return
   fi
-  json="$(printf '%s' "$value" | jq -R '
+  json="$(printf '%s\n' "$value" | jq -R '
     split(",") | map(gsub("^[[:space:]]+|[[:space:]]+$"; "")) |
     map(select(length > 0)) | unique
   ')"
@@ -1290,6 +1313,7 @@ enabled_nodes_need_hy2() {
   local nodes_json="$1"
   jq -e 'any(.[]; endswith("/hy2"))' <<<"$nodes_json" >/dev/null && return 0
   jq -e 'index("*") != null' <<<"$nodes_json" >/dev/null || return 1
+  jq -e '(.paired_nodes | length) > 0' "$STATE_FILE" >/dev/null && return 0
   available_nodes_json | jq -s -e 'any(.[]; .protocol == "hy2")' >/dev/null
 }
 
@@ -1311,8 +1335,7 @@ cmd_user_add() {
         cat <<'EOF'
 Usage: etxr user add --name alice [--uuid UUID] [--password PASS]
        [--expires 2027-01-01T00:00:00Z]
-       [--nodes '*|hk/xhttp/hk,tw/reality/direct']
-       [--routes '*|hk,tw,us']
+       (--nodes '*|hk/xhttp/hk,tw/reality/direct' | --routes 'hk,tw,us')
        [--up-mbps 0] [--down-mbps 0]
 EOF
         return ;;
@@ -1322,12 +1345,17 @@ EOF
   require_state
   [[ -n "$name" ]] || die "必须填写 --name"
   valid_name "$name" || die "用户名格式不正确"
-  user_exists "$name" &&
-    die "用户已存在：$name"
+  (( nodes_set + routes_set == 1 )) ||
+    die "请用 --nodes 指定节点，或用 --routes 指定本机线路；开启全部节点请明确传入 --nodes '*'"
+  state_lock_acquire
+  jq -e --arg name "$name" 'any(.users[]; (.name | ascii_downcase) == ($name | ascii_downcase))' "$STATE_FILE" >/dev/null &&
+    die "用户已存在（不区分大小写）：$name"
   uuid="${uuid:-$(random_uuid)}"
   usage_epoch="$(random_hex 8)"
   domain_epoch="$(random_hex 8)"
   valid_uuid "$uuid" || die "UUID 格式不正确"
+  jq -e --arg uuid "$uuid" 'any(.users[]; (.uuid | ascii_downcase) == ($uuid | ascii_downcase))' "$STATE_FILE" >/dev/null &&
+    die "该 UUID 已分配给其他用户"
   valid_mbps "$up_mbps" || die "上传限速格式不正确"
   valid_mbps "$down_mbps" || die "下载限速格式不正确"
   if [[ -n "$expires" ]]; then
@@ -1344,7 +1372,7 @@ EOF
   if (( nodes_set )); then
     nodes_json="$(enabled_nodes_json "$nodes")"
   elif (( routes_set )) && [[ "$routes" != "*" ]]; then
-    nodes_json="$(printf '%s' "$routes" | jq -R --arg node "$node_name" '
+    nodes_json="$(printf '%s\n' "$routes" | jq -R --arg node "$node_name" '
       split(",") | map(select(length > 0)) |
       map($node + "/xhttp/" + .) | unique
     ')"
@@ -1390,6 +1418,7 @@ EOF
     --arg domain_epoch "$domain_epoch" \
     --argjson routes "$routes_json" --argjson up_mbps "$up_mbps" \
     --argjson enabled_nodes "$nodes_json" --argjson down_mbps "$down_mbps"
+  state_lock_release
   log "已添加用户：$name"
   printf 'UUID：%s\n' "$uuid"
   [[ -z "$password" ]] || printf 'Hysteria2 密码：%s\n' "$password"
@@ -1425,16 +1454,17 @@ cmd_user_list() {
 }
 
 cmd_user_nodes() {
-  local name="${1:-}" nodes="" password="" nodes_json routes_json current_password
+  local name="${1:-}" nodes="" nodes_set=0 password="" nodes_json routes_json current_password
   [[ -n "$name" ]] || die "用法：etxr user nodes 用户名 --nodes 节点列表"
   shift || true
   while (($#)); do
     case "$1" in
-      --nodes) nodes="$2"; shift 2 ;;
+      --nodes) nodes="$2"; nodes_set=1; shift 2 ;;
       --password) password="$2"; shift 2 ;;
       *) die "未知的用户节点参数：$1" ;;
     esac
   done
+  (( nodes_set )) || die "请指定 --nodes，明确传入空字符串可关闭全部节点"
   require_state
   user_exists "$name" || die "用户不存在：$name"
   nodes_json="$(enabled_nodes_json "$nodes")"
@@ -1517,6 +1547,14 @@ cmd_user_limit() {
   log "Updated speed limit for $name: upload=${up_mbps}Mbps download=${down_mbps}Mbps"
 }
 
+collect_live_usage() {
+  (( ! DRY_RUN )) && [[ -x "$DATAPLANE_BIN" && -x "$XRAY_BIN" ]] || return 0
+  systemctl is-active --quiet etxr-xray.service 2>/dev/null || return 0
+  "$DATAPLANE_BIN" meter --state "$STATE_FILE" --usage-file "$USAGE_FILE" \
+    --xray-bin "$XRAY_BIN" --once ||
+    warn "本次流量采集失败，账本仍保留上次结果，重启可能丢失尚未采集的流量"
+}
+
 cmd_user_reset_usage() {
   local name="${1:-}"
   [[ -n "$name" ]] || die "用法：etxr user reset-usage 用户名|all"
@@ -1529,7 +1567,8 @@ cmd_user_reset_usage() {
     state_update '(.users[] | select(.name == $name) | .usage_epoch) = $epoch' \
       --arg name "$name" --arg epoch "$(random_hex 8)"
   fi
-  log "Usage reset requested for $name"
+  collect_live_usage
+  log "已请求重置用户流量：$name"
 }
 
 cmd_user_reset_domains() {
@@ -1682,6 +1721,7 @@ cmd_user_domains() {
   entries="$(jq -s --slurpfile state "$STATE_FILE" --arg name "$name" \
     --argjson limit "$limit" '
     $state[0].users as $configured |
+    (now - 86400 * ($state[0].domain_audit.retention_days // 30)) as $cutoff |
     [
       .[] as $source |
       (if (($source.node // "") | type == "string" and
@@ -1700,7 +1740,7 @@ cmd_user_domains() {
         (.key | type == "string" and
           test("^[A-Za-z0-9._-]{1,253}$")) and
         (.value.connections | type == "number") and
-        (.value.last_seen | type == "number")
+        (.value.last_seen | type == "number" and . >= $cutoff)
       ) |
       {
         user: $identity.name,
@@ -1819,12 +1859,30 @@ cmd_domain() {
   esac
 }
 
+cmd_user_expire() {
+  need_root
+  require_state
+  state_lock_acquire
+  local due digest
+  if [[ -f "$RUNTIME_DIR/next-expiry" ]]; then
+    read -r due digest <"$RUNTIME_DIR/next-expiry" || die "无法读取到期任务"
+    [[ "$due" =~ ^[0-9]+$ ]] || die "到期任务时间格式错误"
+    if (( $(date +%s) >= due )); then
+      [[ "$digest" == "$(sha256sum "$STATE_FILE" | cut -d' ' -f1)" ]] ||
+        die "存在尚未应用的配置，无法自动处理到期用户，请检查并应用"
+      cmd_apply
+    fi
+  fi
+  state_lock_release
+}
+
 cmd_user() {
   local action="${1:-}"; shift || true
   case "$action" in
     add) cmd_user_add "$@" ;;
     remove|rm) cmd_user_remove "$@" ;;
     list|ls) cmd_user_list ;;
+    expire) cmd_user_expire ;;
     limit) cmd_user_limit "$@" ;;
     usage) cmd_user_usage "$@" ;;
     reset-usage) cmd_user_reset_usage "$@" ;;
@@ -1888,6 +1946,9 @@ EOF
   valid_http_path "$path" || die "Path may contain only letters, digits, /, ., _, ~, and -"
   [[ "$path" != "/" ]] || die "Root path / is not allowed"
   [[ -z "$host" ]] || valid_hostname "$host" || die "Invalid HTTP host"
+  if jq -e '.node.role == "exit" and .nginx.mode == "disabled"' "$STATE_FILE" >/dev/null; then
+    die "该从服务器未启用 nginx，不能添加依赖反代的 XHTTP 路径"
+  fi
   [[ "$profile" == "plain" || "$profile" == "vlessenc-vision" ]] ||
     die "Unsupported route profile: $profile"
   if [[ "$profile" == "vlessenc-vision" ]]; then
@@ -2030,8 +2091,9 @@ EOF
     valid_hostname "$server_name" || die "Invalid server name"
     valid_hostname "$host" || die "Invalid HTTP host"
     if [[ "$transport" == "reality" ]]; then
-      [[ -n "$public_key" && -n "$short_id" ]] ||
-        die "Reality exit needs --public-key and --short-id"
+      if ! valid_reality_key "$public_key" || ! valid_reality_id "$short_id"; then
+        die "Reality 出口需要有效的公钥和 2 到 16 位偶数长度的十六进制 Short ID"
+      fi
     fi
     if [[ "$transport" == "tls" ]]; then
       valid_certificate_pins "$pinned_peer_cert_sha256" ||
@@ -2047,19 +2109,16 @@ EOF
     die "Exit already exists: $name"
 
   state_update \
-    '.xray.exits += [{
-      name: $name, address: $address, port: $port, transport: $transport,
-      server_name: $server_name, host: $host, path: $path, uuid: $uuid,
-      encryption: $encryption, flow: $flow, public_key: $public_key,
-      short_id: $short_id, fingerprint: $fingerprint,
-      pinned_peer_cert_sha256: $pin,
-      socks_username: $socks_username, socks_password: $socks_password,
-      xmux: {
-        maxConcurrency: "16-32", maxConnections: 0,
-        cMaxReuseTimes: "64-128", cMaxLifetimeMs: 0,
-        hMaxRequestTimes: "800-900", hKeepAlivePeriod: 0
-      }
-    }]' \
+    '.xray.exits += [({name: $name, address: $address, port: $port, transport: $transport} +
+      if $transport == "socks5" then
+        {socks_username: $socks_username, socks_password: $socks_password}
+      else
+        {server_name: $server_name, host: $host, path: $path, uuid: $uuid,
+         encryption: $encryption, flow: $flow, fingerprint: $fingerprint} +
+        (if $transport == "reality" then {public_key: $public_key, short_id: $short_id}
+         elif $transport == "tls" then {pinned_peer_cert_sha256: $pin}
+         else {} end)
+      end)]' \
     --arg name "$name" --arg address "$address" --arg transport "$transport" \
     --arg server_name "$server_name" --arg host "$host" --arg path "$path" \
     --arg uuid "$uuid" --arg encryption "$encryption" --arg flow "$flow" \
@@ -2156,13 +2215,14 @@ EOF
   done
   unset _sni _sni_entries
   local _sid
-  for _sid in ${short_ids//,/ }; do
-    [[ -z "$_sid" ]] || [[ "$_sid" =~ ^[0-9a-fA-F]{2,16}$ ]] ||
-      die "Invalid Reality short ID: $_sid"
+  local -a ids
+  IFS=, read -ra ids <<<"$short_ids"
+  [[ -n "$short_ids" && "$short_ids" != *, ]] || die "Reality Short ID 不能为空"
+  for _sid in "${ids[@]}"; do
+    valid_reality_id "$_sid" || die "Reality Short ID 必须是 2 到 16 位偶数长度的十六进制字符"
   done
-  unset _sid
-  [[ "$private_key" =~ ^[A-Za-z0-9_-]{20,256}$ ]] || die "Invalid Reality private key"
-  [[ "$public_key" =~ ^[A-Za-z0-9_-]{20,256}$ ]] || die "Invalid Reality public key"
+  valid_reality_key "$private_key" || die "Invalid Reality private key"
+  valid_reality_key "$public_key" || die "Invalid Reality public key"
   local server_names_json short_ids_json
   server_names_json="$(printf '%s' "$server_names" | jq -R 'split(",") | map(select(length > 0))')"
   short_ids_json="$(printf '%s' "$short_ids" | jq -R 'split(",") | map(select(length > 0))')"
@@ -2338,7 +2398,8 @@ render_xray() {
        (((.expires_at | fromdateiso8601?) // 0) > $now_epoch))
     )]' "$STATE_FILE" >"$tmp_users"
   jq '.xray.routes' "$STATE_FILE" >"$tmp_routes"
-  jq '.xray.exits' "$STATE_FILE" >"$tmp_exits"
+  jq '[.xray.routes[].target] as $targets |
+    [.xray.exits[] | select(.name as $name | $targets | index($name) != null)]' "$STATE_FILE" >"$tmp_exits"
   jq '.xray.reality_inbounds' "$STATE_FILE" >"$tmp_reality"
   jq '.xray.relay_inbounds // []' "$STATE_FILE" >"$tmp_relays"
   block="$(jq -r '.xray.block_bittorrent' "$STATE_FILE")"
@@ -2353,6 +2414,7 @@ render_xray() {
     --slurpfile relays "$tmp_relays" \
     --arg node_name "$(jq -r '.node.name' "$STATE_FILE")" \
     --arg loglevel "$loglevel" \
+    --argjson xmux "$XHTTP_XMUX" \
     --arg domain_webhook "${DOMAIN_SOCKET}:/event" \
     --argjson limiter_port "$(jq -r '.data_plane.limiter_port // 18181' "$STATE_FILE")" \
     --argjson api_port "$(jq -r '.data_plane.xray_api_port // 18182' "$STATE_FILE")" \
@@ -2383,88 +2445,55 @@ render_xray() {
         routeOnly: true
       };
 
-    def xhttp_extra_server:
-      {
-        noSSEHeader: false,
-        scMaxEachPostBytes: 1000000,
-        scMaxBufferedPosts: 30,
-        xPaddingBytes: "100-1000"
-      };
-
     def audit_webhook:
       if $domain_audit_enabled then
         {webhook: {url: $domain_webhook, deduplication: 0}}
       else {} end;
 
+    def user_targets($u):
+      [($routes[0][] | select(node_allowed($u; "xhttp"; .name)) | .target),
+       ($realities[0][] | select(node_allowed($u; "reality"; .name)) | "direct"),
+       (if $hy2_enabled and node_allowed($u; "hy2"; "") then "direct" else empty end)] | unique;
+
     def limited_users:
       $users[0] | map(select(
         ((.speed_limit.up_mbps // 0) > 0) or
         ((.speed_limit.down_mbps // 0) > 0)
-      ));
+      ) | . + {targets: user_targets(.)} | select(.targets | length > 0));
 
     def outbound_for_exit($e; $tag; $address; $port; $dialer):
       if ($e.transport // "none") == "socks5" then
         {
           tag: $tag,
           protocol: "socks",
-          settings: {
-            servers: [
-              {
-                address: $address,
-                port: $port
-              }
-              + (if ($e.socks_username // "") == "" then {}
-                else {
-                  users: [{
-                    user: $e.socks_username,
-                    pass: ($e.socks_password // "")
-                  }]
-                } end)
-            ]
-          },
+          settings: ({address: $address, port: $port} +
+            (if ($e.socks_username // "") == "" then {}
+             else {user: $e.socks_username, pass: $e.socks_password} end)),
           streamSettings: {
-            sockopt: ({
-              tcpFastOpen: true,
-              tcpNoDelay: true
-            } + (if $dialer == "" then {} else {dialerProxy: $dialer} end))
+            sockopt: ({tcpFastOpen: true} + (if $dialer == "" then {} else {dialerProxy: $dialer} end))
           }
         }
       else
         {
           tag: $tag,
           protocol: "vless",
-          settings: {
-            vnext: [{
-              address: $address,
-              port: $port,
-              users: [{
-                id: $e.uuid,
-                encryption: ($e.encryption // "none"),
-                level: 0
-              } + (if ($e.flow // "") == "" then {} else {flow: $e.flow} end)]
-            }]
-          },
+          settings: ({
+            address: $address, port: $port, id: $e.uuid,
+            encryption: ($e.encryption // "none")
+          } + (if ($e.flow // "") == "" or
+                  ($e.network == "raw" and $e.transport == "none" and $e.encryption == "none")
+               then {} else {flow: $e.flow} end)),
           streamSettings:
             ({
               network: ($e.network // "xhttp"),
               security: ($e.transport // "none"),
-              sockopt: ({
-                tcpFastOpen: true,
-                tcpNoDelay: true
-              } + (if $dialer == "" then {} else {dialerProxy: $dialer} end))
+              sockopt: ({tcpFastOpen: true} + (if $dialer == "" then {} else {dialerProxy: $dialer} end))
             }
             + (if ($e.network // "xhttp") == "xhttp" then {
                 xhttpSettings: {
                   host: ($e.host // ""),
                   path: $e.path,
-                  mode: "auto",
-                  extra: {
-                    noGRPCHeader: false,
-                    scMaxEachPostBytes: 1000000,
-                    scMinPostsIntervalMs: 30,
-                    xPaddingBytes: "100-1000",
-                    xmux: ($e.xmux // {})
-                  }
+                  extra: {xmux: $xmux}
                 }
               } else {} end)
             + (if ($e.transport // "none") == "tls" then {
@@ -2478,90 +2507,56 @@ render_xray() {
                 )
               } elif ($e.transport // "none") == "reality" then {
                 realitySettings: {
-                  show: false,
                   serverName: $e.server_name,
                   fingerprint: ($e.fingerprint // "chrome"),
-                  publicKey: $e.public_key,
-                  shortId: $e.short_id,
-                  spiderX: "/"
+                  password: $e.public_key,
+                  shortId: $e.short_id
                 }
               } else {} end))
         }
       end;
 
-    def exit_outbounds:
-      $exits[0] | map(
-        . as $e |
-        if (($e.backup_address // "") != "") then [
-          outbound_for_exit($e; ("exit-" + $e.name + "-primary"); $e.address; $e.port; ""),
-          outbound_for_exit($e; ("exit-" + $e.name + "-backup"); $e.backup_address; $e.backup_port; "")
-        ] else [
-          outbound_for_exit($e; ("exit-" + $e.name); $e.address; $e.port; "")
-        ] end
-      ) | flatten;
+    # Selectors match prefixes. Colons cannot occur in ETXR names.
+    def exit_bindings($limited):
+      [$exits[0][] as $e |
+       ([""] + [$limited[] | select(.targets | index($e.name) != null) | .name])[] as $username |
+       (if $username == "" then $e.name else $username + ":" + $e.name end) as $id |
+       (if $username == "" then "" else "limit-" end) as $prefix |
+       {exit: $e, tag: ($prefix + "exit-" + $id),
+        balancer: ($prefix + "failover-" + $id),
+        dialer: (if $username == "" then "" else "limit-socks-" + $username end),
+        backup: (($e.backup_address // "") != "")}];
 
-    def limiter_socks_outbounds:
-      limited_users | map(. as $u | {
-        tag: ("limit-socks-" + $u.name),
+    def exit_outbounds($bindings):
+      [$bindings[] | .exit as $e |
+       if .backup then
+         outbound_for_exit($e; (.tag + ":primary"); $e.address; $e.port; .dialer),
+         outbound_for_exit($e; (.tag + ":backup"); $e.backup_address; $e.backup_port; .dialer)
+       else outbound_for_exit($e; .tag; $e.address; $e.port; .dialer) end];
+
+    def limiter_socks_outbounds($limited):
+      $limited | map({
+        tag: ("limit-socks-" + .name),
         protocol: "socks",
         settings: {
-          servers: [{
-            address: "127.0.0.1",
-            port: $limiter_port,
-            users: [{
-              user: $u.name,
-              pass: $u.subscription_token
-            }]
-          }]
+          address: "127.0.0.1",
+          port: $limiter_port,
+          user: .name,
+          pass: .subscription_token
         }
       });
 
-    def limited_direct_outbounds:
-      limited_users | map(. as $u | {
-        tag: ("limit-direct-" + $u.name),
+    def limited_direct_outbounds($limited):
+      $limited | map(select(.targets | index("direct") != null) | {
+        tag: ("limit-direct-" + .name),
         protocol: "freedom",
         settings: {},
-        streamSettings: {
-          sockopt: {
-            dialerProxy: ("limit-socks-" + $u.name)
-          }
-        }
+        streamSettings: {sockopt: {dialerProxy: ("limit-socks-" + .name)}}
       });
-
-    def limited_exit_outbounds:
-      [
-        limited_users[] as $u |
-        $exits[0][] as $e |
-        if (($e.backup_address // "") != "") then [
-          outbound_for_exit(
-            $e;
-            ("limit-exit-" + $u.name + "-" + $e.name + "-primary");
-            $e.address;
-            $e.port;
-            ("limit-socks-" + $u.name)
-          ),
-          outbound_for_exit(
-            $e;
-            ("limit-exit-" + $u.name + "-" + $e.name + "-backup");
-            $e.backup_address;
-            $e.backup_port;
-            ("limit-socks-" + $u.name)
-          )
-        ] else [
-          outbound_for_exit(
-            $e;
-            ("limit-exit-" + $u.name + "-" + $e.name);
-            $e.address;
-            $e.port;
-            ("limit-socks-" + $u.name)
-          )
-        ] end
-      ] | flatten;
 
     def target_rule($r):
       ($exits[0] | map(select(.name == $r.target)) | first // null) as $e |
       {
-        type: "field",
         inboundTag: [("path-" + $r.name)]
       }
       + (if $r.target == "direct" then {outboundTag: "direct"}
@@ -2570,46 +2565,43 @@ render_xray() {
         else {outboundTag: ("exit-" + $r.target)} end)
       + audit_webhook;
 
-    def limited_route_rules:
+    def limited_route_rules($limited):
       [
         $routes[0][] as $r |
-        limited_users[] as $u |
+        $limited[] as $u |
         select(node_allowed($u; "xhttp"; $r.name)) |
         ($exits[0] | map(select(.name == $r.target)) | first // null) as $e |
         {
-          type: "field",
           inboundTag: [("path-" + $r.name)],
           user: [($u.name + "@" + $r.name)]
         }
         + (if $r.target == "direct" then
             {outboundTag: ("limit-direct-" + $u.name)}
           elif $e != null and (($e.backup_address // "") != "") then
-            {balancerTag: ("limit-failover-" + $u.name + "-" + $r.target)}
+            {balancerTag: ("limit-failover-" + $u.name + ":" + $r.target)}
           else
-            {outboundTag: ("limit-exit-" + $u.name + "-" + $r.target)}
+            {outboundTag: ("limit-exit-" + $u.name + ":" + $r.target)}
           end)
         + audit_webhook
       ];
 
-    def limited_reality_rules:
+    def limited_reality_rules($limited):
       [
         $realities[0][] as $r |
-        limited_users[] as $u |
+        $limited[] as $u |
         select(node_allowed($u; "reality"; $r.name)) |
         {
-          type: "field",
           inboundTag: [("reality-" + $r.name)],
           user: [($u.name + "@" + $r.name)],
           outboundTag: ("limit-direct-" + $u.name)
         } + audit_webhook
       ];
 
-    def limited_hy2_rules:
+    def limited_hy2_rules($limited):
       if $hy2_enabled then [
-        limited_users[] as $u |
+        $limited[] as $u |
         select(node_allowed($u; "hy2"; "")) |
         {
-          type: "field",
           inboundTag: ["hy2-bridge-in"],
           user: [($u.name + "@hy2")],
           outboundTag: ("limit-direct-" + $u.name)
@@ -2619,18 +2611,19 @@ render_xray() {
     def audit_direct_rules:
       if $domain_audit_enabled then
         ($realities[0] | map({
-          type: "field",
           inboundTag: [("reality-" + .name)],
           outboundTag: "direct"
         } + audit_webhook))
         +
         (if $hy2_enabled then [{
-          type: "field",
           inboundTag: ["hy2-bridge-in"],
           outboundTag: "direct"
         } + audit_webhook] else [] end)
       else [] end;
 
+    limited_users as $limited |
+    exit_bindings($limited) as $bindings |
+    ($bindings | map(select(.backup))) as $failovers |
     {
       log: {loglevel: $loglevel},
       inbounds: (
@@ -2649,14 +2642,11 @@ render_xray() {
               security: ($r.security // "none"),
               xhttpSettings: {
                 host: ($r.host // ""),
-                path: $r.path,
-                mode: "auto",
-                extra: xhttp_extra_server
+                path: $r.path
               },
               sockopt: {
                 acceptProxyProtocol: false,
-                tcpFastOpen: true,
-                tcpNoDelay: true
+                tcpFastOpen: true
               }
             }
             + (if ($r.security // "none") == "tls" then {
@@ -2683,23 +2673,13 @@ render_xray() {
             network: "xhttp",
             security: "reality",
             realitySettings: {
-              show: false,
               target: $r.target,
-              xver: 0,
               serverNames: $r.server_names,
               privateKey: $r.private_key,
               shortIds: $r.short_ids
             },
-            xhttpSettings: {
-              host: "",
-              path: $r.path,
-              mode: "auto",
-              extra: xhttp_extra_server
-            },
-            sockopt: {
-              tcpFastOpen: true,
-              tcpNoDelay: true
-            }
+            xhttpSettings: {path: $r.path},
+            sockopt: {tcpFastOpen: true}
           },
           sniffing: sniffing
         }))
@@ -2712,19 +2692,16 @@ render_xray() {
           settings: {
             clients: [{
               id: $r.uuid,
-              level: 0,
+              level: 1,
               email: ("relay@" + $r.name),
-              flow: ($r.flow // "xtls-rprx-vision")
+              flow: (if $r.decryption == "none" then "" else $r.flow end)
             }],
             decryption: $r.decryption
           },
           streamSettings: {
             network: "raw",
             security: "none",
-            sockopt: {
-              tcpFastOpen: true,
-              tcpNoDelay: true
-            }
+            sockopt: {tcpFastOpen: true}
           },
           sniffing: sniffing
         }))
@@ -2745,10 +2722,7 @@ render_xray() {
           streamSettings: {
             network: "raw",
             security: "none",
-            sockopt: {
-              tcpFastOpen: true,
-              tcpNoDelay: true
-            }
+            sockopt: {tcpFastOpen: true}
           },
           sniffing: sniffing
         }] else [] end)
@@ -2764,46 +2738,40 @@ render_xray() {
       outbounds: (
         [
           {tag: "direct", protocol: "freedom", settings: {}},
-          {tag: "blocked", protocol: "blackhole", settings: {}}
-        ] + exit_outbounds + limiter_socks_outbounds +
-        limited_direct_outbounds + limited_exit_outbounds
+          {tag: "blocked", protocol: "freedom", settings: {firewall: [{action: "block"}]}}
+        ] + exit_outbounds($bindings) + limiter_socks_outbounds($limited) +
+        limited_direct_outbounds($limited)
       ),
       routing: {
-        domainStrategy: "IPIfNonMatch",
         rules: (
           [{
-            type: "field",
             inboundTag: ["api-in"],
             outboundTag: "api"
           }]
           +
           (if $block then [{
-            type: "field",
             protocol: ["bittorrent"],
             outboundTag: "blocked"
           }] else [] end)
           +
-          limited_route_rules
+          limited_route_rules($limited)
           +
-          limited_reality_rules
+          limited_reality_rules($limited)
           +
-          limited_hy2_rules
+          limited_hy2_rules($limited)
           +
           ($relays[0] | map(
             if (.public // false) and ((.allowed_source // "") != "") then [
               {
-                type: "field",
                 inboundTag: [("relay-" + .name)],
                 source: [.allowed_source],
                 outboundTag: "direct"
               },
               {
-                type: "field",
                 inboundTag: [("relay-" + .name)],
                 outboundTag: "blocked"
               }
             ] else [{
-              type: "field",
               inboundTag: [("relay-" + .name)],
               outboundTag: "direct"
             }] end
@@ -2813,30 +2781,10 @@ render_xray() {
           +
           ($routes[0] | map(target_rule(.)))
         ),
-        balancers:
-          (
-            ($exits[0] | map(select((.backup_address // "") != "") | {
-              tag: ("failover-" + .name),
-              selector: [("exit-" + .name + "-primary")],
-              fallbackTag: ("exit-" + .name + "-backup"),
-              strategy: {type: "leastPing"}
-            }))
-            +
-            ([
-              limited_users[] as $u |
-              $exits[0][] |
-              select((.backup_address // "") != "") |
-              {
-                tag: ("limit-failover-" + $u.name + "-" + .name),
-                selector: [
-                  ("limit-exit-" + $u.name + "-" + .name + "-primary")
-                ],
-                fallbackTag:
-                  ("limit-exit-" + $u.name + "-" + .name + "-backup"),
-                strategy: {type: "leastPing"}
-              }
-            ])
-          )
+        balancers: ($failovers | map({
+          tag: .balancer, selector: [(.tag + ":primary")],
+          fallbackTag: (.tag + ":backup"), strategy: {type: "leastPing"}
+        }))
       },
       policy: {
         levels: {
@@ -2852,21 +2800,9 @@ render_xray() {
         services: ["StatsService"]
       }
     }
-    + (if ($exits[0] | map(select((.backup_address // "") != "")) | length) > 0 then {
+    + (if ($failovers | length) > 0 then {
         observatory: {
-          subjectSelector: (
-            (
-              $exits[0] | map(select((.backup_address // "") != "") |
-                ("exit-" + .name + "-primary"))
-            )
-            +
-            ([
-              limited_users[] as $u |
-              $exits[0][] |
-              select((.backup_address // "") != "") |
-              ("limit-exit-" + $u.name + "-" + .name + "-primary")
-            ])
-          ),
+          subjectSelector: ($failovers | map(.tag + ":primary")),
           probeUrl: "https://connectivitycheck.gstatic.com/generate_204",
           probeInterval: "10s",
           enableConcurrency: true
@@ -3386,9 +3322,9 @@ validate_worker_subscription_entry() {
       (.path | valid_path) and
       (.server_names | type == "array" and length > 0 and
         all(.[]; valid_host)) and
-      (.public_key | type == "string" and test("^[A-Za-z0-9_-]{20,128}$")) and
+      (.public_key | type == "string" and test("^[A-Za-z0-9_-]{43}$")) and
       (.short_ids | type == "array" and length > 0 and
-        all(.[]; type == "string" and test("^[0-9a-fA-F]{2,32}$")))
+        all(.[]; type == "string" and test("^([0-9a-fA-F]{2}){1,8}$")))
     ) and
     (.hysteria2.enabled | type == "boolean") and
     (.hysteria2.port | valid_port) and
@@ -3417,29 +3353,39 @@ subscription_worker_entries() {
   done < <(jq -c '(.paired_nodes // [])[]' "$STATE_FILE")
 }
 
-available_nodes_json() {
+subscription_entries() {
   {
     subscription_entry_from_state
     subscription_worker_entries
-  } | jq -s -c '
+  } | jq -sc '
+    # Number collisions before user filtering so all consumers see the same labels.
+    foreach .[] as $e ({seen: {}};
+      .entry = $e |
+      reduce ($e.xray | path(.routes[]?, .reality_inbounds[]?)) as $p (.;
+        ($e.xray | getpath($p)) as $r |
+        ($e.node.name + "-" +
+          (if $p[0] == "reality_inbounds" then "Reality-XHTTP"
+           else (if $r.target == "direct" then "" else $r.target + "-" end) +
+                (if $r.profile == "vlessenc-vision" then "VLESS-Encryption-XHTTP" else "XHTTP" end)
+           end)) as $label |
+        .seen[$label] += 1 |
+        .seen[$label] as $n |
+        .entry.xray |= setpath($p + ["label"]; if $n == 1 then $label else "\($label) #\($n)" end)
+      );
+      .entry
+    )
+  '
+}
+
+available_nodes_json() {
+  subscription_entries | jq -s -c '
     [
       .[] as $entry |
       ($entry.xray.routes[]? | {
-        key: ($entry.node.name + "/xhttp/" + .name),
-        label: (
-          $entry.node.name + "-" +
-          (if .target == "direct" then ""
-           else (.target + "-") end) +
-          (if .profile == "vlessenc-vision" then
-             "VLESS-Encryption-XHTTP"
-           else "XHTTP" end)
-        ),
-        protocol: "xhttp"
+        key: ($entry.node.name + "/xhttp/" + .name), label: .label, protocol: "xhttp"
       }),
       ($entry.xray.reality_inbounds[]? | {
-        key: ($entry.node.name + "/reality/" + .name),
-        label: ($entry.node.name + "-Reality-XHTTP"),
-        protocol: "reality"
+        key: ($entry.node.name + "/reality/" + .name), label: .label, protocol: "reality"
       }),
       (if $entry.hysteria2.enabled then {
         key: ($entry.node.name + "/hy2"),
@@ -3535,8 +3481,8 @@ prompt_user_node_selection() {
 vless_link_for_route() {
   local route="$1" user="$2" entry="$3"
   local uuid domain address port path profile encryption flow host query tls_pin
-  local entry_name target protocol fragment
-  IFS=$'\x1f' read -r uuid domain address port path profile encryption flow host tls_pin entry_name target \
+  local fragment
+  IFS=$'\x1f' read -r uuid domain address port path profile encryption flow host tls_pin fragment \
     <<<"$(jq -rn --argjson r "$route" --argjson e "$entry" --argjson u "$user" '
       [
         $u.uuid,
@@ -3550,8 +3496,7 @@ vless_link_for_route() {
         ($r.flow // ""),
         (if ($r.host // "") == "" then $e.node.domain else $r.host end),
         ($e.nginx.pinned_peer_cert_sha256 // ""),
-        $e.node.name,
-        ($r.target // "direct")
+        $r.label
       ] | join("\u001f")')"
   valid_certificate_pins "$tls_pin" || die "订阅中的 TLS 证书指纹格式无效"
   # nginx may forward plaintext to loopback, but every exported XHTTP endpoint
@@ -3561,21 +3506,17 @@ vless_link_for_route() {
   [[ -z "$flow" ]] || query+="&flow=$(urlencode "$flow")"
   if [[ "$profile" == "vlessenc-vision" ]]; then
     local extra
-    extra='{"xmux":{"maxConcurrency":"16-32","maxConnections":0,"cMaxReuseTimes":"64-128","cMaxLifetimeMs":0,"hMaxRequestTimes":"800-900","hKeepAlivePeriod":0}}'
+    extra="$(jq -cn --argjson xmux "$XHTTP_XMUX" '{xmux:$xmux}')"
     query+="&extra=$(urlencode "$extra")"
   fi
-  protocol="XHTTP"
-  [[ "$profile" != "vlessenc-vision" ]] || protocol="VLESS-Encryption-XHTTP"
-  fragment="${entry_name}-${protocol}"
-  [[ "$target" == "direct" ]] || fragment="${entry_name}-${target}-${protocol}"
   printf 'vless://%s@%s:%s?%s#%s\n' \
     "$uuid" "$address" "$port" "$query" "$(urlencode "$fragment")"
 }
 
 vless_link_for_reality() {
   local reality="$1" user="$2" entry="$3"
-  local uuid address name port path sni public_key short_id query entry_name
-  IFS=$'\x1f' read -r uuid address name port path sni public_key short_id entry_name \
+  local uuid address name port path sni public_key short_id query fragment
+  IFS=$'\x1f' read -r uuid address name port path sni public_key short_id fragment \
     <<<"$(jq -rn --argjson r "$reality" --argjson e "$entry" --argjson u "$user" '
       [
         $u.uuid,
@@ -3586,7 +3527,7 @@ vless_link_for_reality() {
         ($r.server_names[0] // ""),
         ($r.public_key // ""),
         ($r.short_ids[0] // ""),
-        $e.node.name
+        $r.label
       ] | join("\u001f")')"
   if [[ -z "$public_key" ]]; then
     warn "Reality $name has no public_key in state; client link omitted"
@@ -3595,7 +3536,7 @@ vless_link_for_reality() {
   query="encryption=none&security=reality&sni=$(urlencode "$sni")&fp=chrome&pbk=$(urlencode "$public_key")&sid=$(urlencode "$short_id")&type=xhttp&path=$(urlencode "$path")&mode=auto"
   printf 'vless://%s@%s:%s?%s#%s\n' \
     "$uuid" "$address" "$port" "$query" \
-    "$(urlencode "${entry_name}-Reality-XHTTP")"
+    "$(urlencode "$fragment")"
 }
 
 hy2_link_for_user() {
@@ -3648,130 +3589,81 @@ subscription_links_for_entry() {
 }
 
 subscription_plain_hoisted() {
-  local user="$1" entry
-  entry="$SUB_HOIST_ENTRY"
-  subscription_links_for_entry "$user" "$entry"
-  if [[ "$SUB_HOIST_ROLE" != "exit" ]]; then
-    while IFS= read -r entry; do
-      [[ -n "$entry" ]] || continue
-      subscription_links_for_entry "$user" "$entry"
-    done <<<"$SUB_HOIST_WORKERS"
-  fi
+  local user="$1" entries="$2" entry
+  while IFS= read -r entry; do
+    [[ -n "$entry" ]] || continue
+    subscription_links_for_entry "$user" "$entry" || return 1
+  done <<<"$entries"
 }
 
 subscription_plain() {
   local name="$1" user
   user="$(active_user_json "$name")" || die "用户不存在、已暂停或已过期：$name"
-  SUB_HOIST_ENTRY="$(subscription_entry_from_state)" \
-  SUB_HOIST_ROLE="$(jq -r '.node.role' "$STATE_FILE")" \
-  SUB_HOIST_WORKERS="$([[ "$(jq -r '.node.role' "$STATE_FILE")" != "exit" ]] && subscription_worker_entries || true)" \
-  subscription_plain_hoisted "$user"
+  local entries
+  entries="$(subscription_entries)" || die "读取订阅节点失败"
+  subscription_plain_hoisted "$user" "$entries"
 }
 
-# mihomo (Clash Meta / Clash Verge Rev) profile. VLESS Encryption routes are
-# omitted because mihomo does not implement that Xray extension.
-clash_proxies_for_entry() {
-  local user="$1" entry="$2" route reality route_name entry_name node_key
-  local uuid domain address port path host target profile
-  local tls_port line name pub_key sni short_id
-  local route_count reality_count rname
-  IFS=$'\x1f' read -r entry_name uuid domain address tls_port \
-    <<<"$(jq -rn --argjson e "$entry" --argjson u "$user" '
-      [$e.node.name, $u.uuid, $e.node.domain, $e.node.address,
-       ($e.nginx.tls_port // 443)] | join("\u001f")')"
-  # mihomo rejects duplicate proxy names; append the route name when one node
-  # exports several routes so every generated proxy stays unique.
-  route_count="$(jq -r '[.xray.routes[]? |
-    select((.profile // "plain") == "plain")] | length' <<<"$entry")"
-  reality_count="$(jq -r '[.xray.reality_inbounds[]?] | length' <<<"$entry")"
-  while IFS=$'\x1f' read -r route_name path port target profile host; do
-    [[ -n "$route_name" ]] || continue
-    node_key="${entry_name}/xhttp/${route_name}"
-    user_node_allowed "$user" "$node_key" || continue
-    [[ "$profile" == "plain" ]] || continue
-    if [[ "$route_count" -gt 1 ]]; then
-      name="${entry_name}-${route_name}-XHTTP"
-      [[ "$target" == "direct" ]] || name="${entry_name}-${route_name}-${target}-XHTTP"
-    else
-      name="${entry_name}-XHTTP"
-      [[ "$target" == "direct" ]] || name="${entry_name}-${target}-XHTTP"
-    fi
-    printf '  - {name: "%s", type: vless, server: "%s", port: %s, uuid: "%s", udp: true, tls: true, servername: "%s", client-fingerprint: chrome, network: xhttp, xhttp-opts: {path: "%s"%s, mode: auto}}\n' \
-      "$name" "$address" "$port" "$uuid" "$domain" "$path" \
-      "$([[ -z "$host" ]] || printf ', host: "%s"' "$host")"
-  done < <(jq -r --argjson e "$entry" --arg tp "$tls_port" '
-    .xray.routes[]? | [
-      .name,
-      .path,
-      (if (.direct // false) then (.public_port // .port) else ($tp | tonumber) end),
-      (.target // "direct"),
-      (.profile // "plain"),
-      (.host // "")
-    ] | join("\u001f")' <<<"$entry")
-  while IFS=$'\x1f' read -r route_name pub_key sni short_id port path; do
-    [[ -n "$route_name" ]] || continue
-    node_key="${entry_name}/reality/${route_name}"
-    user_node_allowed "$user" "$node_key" || continue
-    [[ -n "$pub_key" ]] || continue
-    rname="${entry_name}-Reality-XHTTP"
-    [[ "$reality_count" -le 1 ]] || rname="${entry_name}-${route_name}-Reality-XHTTP"
-    printf '  - {name: "%s", type: vless, server: "%s", port: %s, uuid: "%s", udp: true, tls: true, servername: "%s", client-fingerprint: chrome, network: xhttp, xhttp-opts: {path: "%s", mode: auto}, reality-opts: {public-key: "%s", short-id: "%s"}}\n' \
-      "$rname" "$address" "$port" "$uuid" "$sni" "$path" "$pub_key" "$short_id"
-  done < <(jq -r --argjson e "$entry" '
-    .xray.reality_inbounds[]? | [
-      .name,
-      (.public_key // ""),
-      (.server_names[0] // ""),
-      (.short_ids[0] // ""),
-      .port,
-      .path
-    ] | join("\u001f")' <<<"$entry")
-  if [[ "$(jq -r '.hysteria2.enabled // false' <<<"$entry")" == "true" ]] &&
-     [[ "$(jq -r '.hy2_password // ""' <<<"$user")" != "" ]] &&
-     user_node_allowed "$user" "${entry_name}/hy2"; then
-    local hy2_port hy2_obfs hy2_pw hy2_obfs_pw hy2_insecure hy2_extra=""
-    IFS=$'\x1f' read -r hy2_port hy2_obfs hy2_pw hy2_obfs_pw hy2_insecure \
-      <<<"$(jq -rn --argjson e "$entry" --argjson u "$user" '
-        [($e.hysteria2.port // 443), ($e.hysteria2.obfs // "none"),
-         $u.hy2_password, ($e.hysteria2.obfs_password // ""),
-         ($e.hysteria2.insecure // false)] | join("\u001f")')"
-    [[ "$hy2_obfs" == "none" ]] ||
-      hy2_extra=", obfs: ${hy2_obfs}, obfs-password: \"${hy2_obfs_pw}\""
-    # Passwords are free-form (only control chars rejected); escape the
-    # double-quoted YAML metacharacters so a quote or backslash cannot
-    # corrupt the whole generated profile.
-    hy2_pw="${hy2_pw//\\/\\\\}"
-    hy2_pw="${hy2_pw//\"/\\\"}"
-    hy2_obfs_pw="${hy2_obfs_pw//\\/\\\\}"
-    hy2_obfs_pw="${hy2_obfs_pw//\"/\\\"}"
-    [[ "$hy2_insecure" != "true" ]] || hy2_extra+=", skip-cert-verify: true"
-    printf '  - {name: "%s-Hysteria2", type: hysteria2, server: "%s", port: %s, password: "%s", sni: "%s", udp: true%s}\n' \
-      "$entry_name" "$address" "$hy2_port" "$hy2_pw" "$domain" "$hy2_extra"
-  fi
+# JSON flow mappings are valid YAML and preserve opaque passwords and keys.
+clash_proxies() {
+  local user="$1"
+  jq -rs --argjson user "$user" --argjson xmux "$XHTTP_XMUX" '
+    def allowed($key):
+      ($user.enabled_nodes // ["*"]) as $nodes |
+      (($nodes | index("*")) != null or ($nodes | index($key)) != null);
+    def xhttp($sni; $path):
+      {type: "vless", uuid: $user.uuid, tls: true, servername: $sni,
+       "client-fingerprint": "chrome", network: "xhttp",
+       "xhttp-opts": {path: $path, mode: "auto"}};
+    def entry_proxies:
+      . as $e | .node.name as $node | .node.domain as $domain |
+      {server: .node.address, udp: true} as $base |
+      ($e.nginx.pinned_peer_cert_sha256 // "") as $pin |
+      (
+        .xray.routes[]? |
+        select(allowed($node + "/xhttp/" + .name)) |
+        (.profile == "vlessenc-vision") as $encrypted |
+        $base + {name: .label, port: (if .direct then (.public_port // .port) else ($e.nginx.tls_port // 443) end)} +
+        (xhttp($domain; .path) * {"xhttp-opts": {host: (if (.host // "") == "" then $domain else .host end)}}) +
+        (if $pin == "" then {} else {fingerprint: ($pin | split(",")[0])} end) +
+        (if $encrypted then {encryption: .client_encryption, flow: .flow} else {} end) |
+        .["xhttp-opts"]["reuse-settings"] = {
+          "max-concurrency": $xmux.maxConcurrency,
+          "c-max-reuse-times": $xmux.cMaxReuseTimes,
+          "h-max-request-times": $xmux.hMaxRequestTimes
+        }
+      ), (
+        .xray.reality_inbounds[]? |
+        select(allowed($node + "/reality/" + .name)) |
+        $base + xhttp(.server_names[0]; .path) + {
+          name: .label,
+          port: .port, "reality-opts": {
+            "public-key": .public_key, "short-id": .short_ids[0], "support-x25519mlkem768": true
+          }
+        }
+      ), (
+        .hysteria2 |
+        select(.enabled and ($user.hy2_password // "") != "" and allowed($node + "/hy2")) |
+        $base + {name: ($node + "-Hysteria2"), type: "hysteria2", port: .port,
+                 password: $user.hy2_password, sni: $domain} +
+        (if .obfs == "salamander" then {obfs: .obfs, "obfs-password": .obfs_password} else {} end) +
+        (if .insecure then {"skip-cert-verify": true} else {} end)
+      );
+    .[] | entry_proxies | "  - " + tojson
+  '
 }
 
 subscription_clash_hoisted() {
-  local user="$1" entry proxies chunk
-  entry="$SUB_HOIST_ENTRY"
-  proxies=""
-  chunk="$(clash_proxies_for_entry "$user" "$entry")"
-  [[ -z "$chunk" ]] || proxies+="${chunk}"$'\n'
-  if [[ "$SUB_HOIST_ROLE" != "exit" ]]; then
-    while IFS= read -r entry; do
-      [[ -n "$entry" ]] || continue
-      chunk="$(clash_proxies_for_entry "$user" "$entry")"
-      [[ -z "$chunk" ]] || proxies+="${chunk}"$'\n'
-    done <<<"$SUB_HOIST_WORKERS"
-  fi
+  local user="$1" entries="$2" proxies
+  proxies="$(clash_proxies "$user" <<<"$entries")" ||
+    die "生成 Clash 节点失败"
   printf '# Generated by etxr %s. Do not edit.\n' "$VERSION"
-  printf '# 完整配置：直接导入 Clash Verge Rev/mihomo。\n'
-  printf '# 在外部配置中作为 proxy-provider 引用时，mihomo 只读取本文件的 proxies 部分。\n'
   if [[ -z "$proxies" ]]; then
-    printf 'proxies: []\nproxy-groups:\n  - name: 🎯 全球直连\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,🎯 全球直连\n'
+    printf '# 当前用户没有可用节点\nproxies: []\nrules:\n  - MATCH,REJECT\n'
     return
   fi
-  printf 'mixed-port: 7890\nmode: rule\nlog-level: info\nipv6: true\nunified-delay: true\ntcp-concurrent: true\nfind-process-mode: off\ngeodata-mode: false\ngeodata-loader: memconservative\ngeo-auto-update: false\nglobal-ua: clash.meta\netag-support: true\nkeep-alive-interval: 30\n\nprofile:\n  store-selected: true\n  store-fake-ip: true\n\ngeox-url:\n  mmdb: "https://v6.gh-proxy.org/https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb"\n  geoip: "https://v6.gh-proxy.org/https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat"\n  geosite: "https://v6.gh-proxy.org/https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat"\n  asn: "https://v6.gh-proxy.org/https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/GeoLite2-ASN.mmdb"\n\nsniffer:\n  enable: true\n  force-dns-mapping: true\n  parse-pure-ip: true\n  override-destination: true\n  sniff:\n    HTTP:\n      ports: [80, 8080-8880]\n    TLS:\n      ports: [443, 8443]\n    QUIC:\n      ports: [443, 8443]\n  skip-domain:\n    - "Mijia Cloud"\n    - "+.push.apple.com"\n\ndns:\n  enable: true\n  listen: 0.0.0.0:1053\n  cache-algorithm: arc\n  prefer-h3: false\n  use-system-hosts: true\n  ipv6: false\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n  fake-ip-range6: "fdfe:dcba:9876::1/64"\n  fake-ip-filter-mode: blacklist\n  fake-ip-filter:\n    - "+.lan"\n    - "+.local"\n    - "*.arpa"\n    - "time.*.com"\n    - "ntp.*.com"\n    - "+.market.xiaomi.com"\n    - "localhost.ptlogin2.qq.com"\n    - "+.msftconnecttest.com"\n    - "+.msftncsi.com"\n    - "+.cdn.nintendo.net"\n    - "+.stun.playstation.net"\n    - "+.push.apple.com"\n  default-nameserver:\n    - 223.5.5.5\n    - 119.29.29.29\n  nameserver:\n    - https://doh.pub/dns-query\n    - https://dns.alidns.com/dns-query\n  direct-nameserver:\n    - 223.5.5.5\n    - 119.29.29.29\n  proxy-server-nameserver:\n    - https://doh.pub/dns-query\n  nameserver-policy:\n    "geosite:cn,private":\n      - https://doh.pub/dns-query\n      - https://dns.alidns.com/dns-query\n    "geosite:geolocation-!cn":\n      - "https://dns.google/dns-query#🚀 节点选择"\n      - "https://cloudflare-dns.com/dns-query#🚀 节点选择"\n\nproxies:\n'
-  printf '%s' "$proxies"
+  printf 'mixed-port: 7890\nmode: rule\nlog-level: info\nipv6: true\nunified-delay: true\ntcp-concurrent: true\nfind-process-mode: off\ngeodata-mode: false\ngeodata-loader: memconservative\ngeo-auto-update: false\nglobal-ua: clash.meta\netag-support: true\nkeep-alive-interval: 30\n\nprofile:\n  store-selected: true\n  store-fake-ip: true\n\ngeox-url:\n  mmdb: "https://v6.gh-proxy.org/https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb"\n  geoip: "https://v6.gh-proxy.org/https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat"\n  geosite: "https://v6.gh-proxy.org/https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat"\n  asn: "https://v6.gh-proxy.org/https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/GeoLite2-ASN.mmdb"\n\nsniffer:\n  enable: true\n  force-dns-mapping: true\n  parse-pure-ip: true\n  override-destination: true\n  sniff:\n    HTTP:\n      ports: [80, 8080-8880]\n    TLS:\n      ports: [443, 8443]\n    QUIC:\n      ports: [443, 8443]\n  skip-domain:\n    - "Mijia Cloud"\n    - "+.push.apple.com"\n\ndns:\n  enable: true\n  listen: 127.0.0.1:1053\n  cache-algorithm: arc\n  prefer-h3: false\n  use-system-hosts: true\n  ipv6: false\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n  fake-ip-range6: "fdfe:dcba:9876::1/64"\n  fake-ip-filter-mode: blacklist\n  fake-ip-filter:\n    - "+.lan"\n    - "+.local"\n    - "*.arpa"\n    - "time.*.com"\n    - "ntp.*.com"\n    - "+.market.xiaomi.com"\n    - "localhost.ptlogin2.qq.com"\n    - "+.msftconnecttest.com"\n    - "+.msftncsi.com"\n    - "+.cdn.nintendo.net"\n    - "+.stun.playstation.net"\n    - "+.push.apple.com"\n  default-nameserver:\n    - 223.5.5.5\n    - 119.29.29.29\n  nameserver:\n    - https://doh.pub/dns-query\n    - https://dns.alidns.com/dns-query\n  direct-nameserver:\n    - 223.5.5.5\n    - 119.29.29.29\n  proxy-server-nameserver:\n    - https://doh.pub/dns-query\n  nameserver-policy:\n    "geosite:cn,private":\n      - https://doh.pub/dns-query\n      - https://dns.alidns.com/dns-query\n    "geosite:geolocation-!cn":\n      - "https://dns.google/dns-query#🚀 节点选择"\n      - "https://cloudflare-dns.com/dns-query#🚀 节点选择"\n\nproxies:\n'
+  printf '%s\n' "$proxies"
   cat <<'CLASHEOF'
 proxy-groups:
   - name: 🚀 节点选择
@@ -3810,14 +3702,14 @@ rules:
   # Apple 常用服务走直连（国内有 CDN）；开发者/测试服务走代理
   # （显式规则必须排在 cn 列表之前：geosite cn 也收录了部分
   #   apple/microsoft 子域，放后面会被 cn 兜底直连静默吞掉）
+  - DOMAIN,testflight.apple.com,🚀 节点选择
+  - DOMAIN,developer.apple.com,🚀 节点选择
   - DOMAIN-SUFFIX,apple.com,🎯 全球直连
   - DOMAIN-SUFFIX,icloud.com,🎯 全球直连
   - DOMAIN-SUFFIX,icloud-content.com,🎯 全球直连
   - DOMAIN-SUFFIX,mzstatic.com,🎯 全球直连
   - DOMAIN-SUFFIX,cdn-apple.com,🎯 全球直连
   - DOMAIN-SUFFIX,aaplimg.com,🎯 全球直连
-  - DOMAIN,testflight.apple.com,🚀 节点选择
-  - DOMAIN,developer.apple.com,🚀 节点选择
   - DOMAIN-SUFFIX,steamcontent.com,🎯 全球直连
   - DOMAIN-SUFFIX,steampipe.akamaized.net,🎯 全球直连
   - DOMAIN-SUFFIX,steamserver.net,🎯 全球直连
@@ -3857,13 +3749,8 @@ render_subscriptions() {
   [[ "$(jq -r '.subscription.enabled // false' "$STATE_FILE")" == "true" ]] ||
     return 0
   # Hoist shared data once (avoids re-parsing state.json per user per format)
-  local _role _master_entry _worker_entries
-  _role="$(jq -r '.node.role' "$STATE_FILE")"
-  _master_entry="$(subscription_entry_from_state)"
-  _worker_entries=""
-  if [[ "$_role" != "exit" ]]; then
-    _worker_entries="$(subscription_worker_entries)"
-  fi
+  local entries
+  entries="$(subscription_entries)" || die "读取订阅节点失败"
   while IFS= read -r user; do
     [[ -n "$user" ]] || continue
     IFS=$'\x1f' read -r token name \
@@ -3872,11 +3759,10 @@ render_subscriptions() {
     valid_subscription_prefix "$(jq -r '.subscription_prefix' <<<"$user")" ||
       die "Invalid subscription prefix in state"
     _UW_LAST_USER=""  # reset node-allowed cache for new user
-    plain="$(SUB_HOIST_ENTRY="$_master_entry" SUB_HOIST_WORKERS="$_worker_entries" SUB_HOIST_ROLE="$_role" subscription_plain_hoisted "$user")"
+    plain="$(subscription_plain_hoisted "$user" "$entries")" || die "生成订阅失败"
     printf '%s' "$plain" | base64 -w 0 >"${target_dir}/${token}"
     chmod 600 "${target_dir}/${token}"
-    _UW_LAST_USER=""  # reset cache for clash pass
-    SUB_HOIST_ENTRY="$_master_entry" SUB_HOIST_WORKERS="$_worker_entries" SUB_HOIST_ROLE="$_role" subscription_clash_hoisted "$user" >"${target_dir}/${token}.yaml"
+    subscription_clash_hoisted "$user" "$entries" >"${target_dir}/${token}.yaml" || die "生成 Clash 订阅失败"
     chmod 600 "${target_dir}/${token}.yaml"
   done < <(jq -c '.users[] | select(
     .enabled == true and
@@ -3886,7 +3772,7 @@ render_subscriptions() {
 }
 
 cmd_render() {
-  local out="$GENERATED_DIR"
+  local out="$GENERATED_DIR" live_nodes output_dir
   while (($#)); do
     case "$1" in
       --out) out="$2"; shift 2 ;;
@@ -3896,9 +3782,17 @@ cmd_render() {
   done
   require_state
   state_lock_acquire
-  ensure_control_state
-  render_control_desired
+  live_nodes="$(realpath -m "$CONTROL_DIR/nodes")" || die "无法解析控制目录"
+  output_dir="$(realpath -m "$out")" || die "无法解析输出目录"
+  [[ "$live_nodes/" != "$output_dir/"* && "$output_dir/" != "$live_nodes/"* &&
+     "$(realpath -m "$out/control/nodes")" != "$live_nodes" ]] ||
+    die "配置输出目录不能与已发布控制配置重叠"
+  local live_path
+  live_path="$(jq -r '.xray.config_path' "$STATE_FILE")"
+  [[ "$live_path" == *.json && "$(realpath -m "$live_path")" != "$(realpath -m "$out/xray.json")" ]] ||
+    die "Xray 运行配置必须是独立于生成目录的 .json 文件"
   mkdir -p "$out"
+  render_control_desired "$out/control/nodes" || die "生成控制配置失败"
   render_xray "$out/xray.json"
   jq -e 'type == "object"' "$out/xray.json" >/dev/null ||
     die "生成的 Xray 配置无效"
@@ -4044,11 +3938,11 @@ validate_state_semantics() {
   if ! jq -e '
     ([.xray.routes[].name] | length == (unique | length)) and
     ([.xray.routes[].path] | length == (unique | length)) and
-    ([.xray.routes[].port] | length == (unique | length)) and
     ([.xray.exits[].name] | length == (unique | length)) and
-    ([.users[].name] | length == (unique | length))
+    ([.users[].name | ascii_downcase] | length == (unique | length)) and
+    ([.users[].uuid | ascii_downcase] | length == (unique | length))
   ' "$STATE_FILE" >/dev/null; then
-    warn "Duplicate route, exit, user, path, or port"
+    warn "线路、出口、用户、UUID、路径或端口重复"
     errors=1
   fi
   if jq -e '
@@ -4139,21 +4033,17 @@ validate_state_semantics() {
     errors=1
   fi
   if ! jq -e '
-    (([.xray.routes[]?.port] +
-      [.xray.reality_inbounds[]? | (.listen_port // .port)] +
-      [.xray.relay_inbounds[]?.port] +
-      [
-        (.data_plane.limiter_port // 18181),
-        (.data_plane.xray_api_port // 18182),
-        (if (.hysteria2.enabled // false) then
-          (.data_plane.hy2_bridge_port // 18183)
-        else empty end)
-      ] +
-      (if (.control.enabled // false) then
-        [(.control.port // 18180)]
-      else [] end)) |
-      map(select(type == "number"))) as $tcp |
-    ($tcp | length) == ($tcp | unique | length)
+    def local_port($port): {listen: "127.0.0.1", port: $port};
+    [
+      (.xray.routes[]?, .xray.reality_inbounds[]?, .xray.relay_inbounds[]? |
+        {listen: (.listen // "0.0.0.0"), port: (.listen_port // .port)}),
+      local_port(.data_plane.limiter_port // 18181),
+      local_port(.data_plane.xray_api_port // 18182),
+      (if .hysteria2.enabled then local_port(.data_plane.hy2_bridge_port // 18183) else empty end),
+      (if .control.enabled then local_port(.control.port // 18180) else empty end)
+    ] | group_by(.port) | all(.[];
+      length == 1 or
+      (map(.listen) | index("0.0.0.0") == null and length == (unique | length)))
   ' "$STATE_FILE" >/dev/null; then
     warn "Xray TCP ports conflict inside the state"
     errors=1
@@ -4277,15 +4167,17 @@ cmd_validate() {
   validate_state_semantics || rc=1
 
   if [[ -x "$XRAY_BIN" ]]; then
-    "$XRAY_BIN" run -test -config "$temp/xray.json" || rc=1
+    xray_test_generated "$temp/xray.json" || rc=1
   else
-    warn "Xray binary not found; skipped Xray runtime validation"
+    warn "找不到 Xray，无法完成核心配置验证"
+    rc=1
   fi
   if [[ -f "$temp/sing-box.json" ]]; then
     if [[ -x "$SING_BOX_BIN" ]]; then
       "$SING_BOX_BIN" check -c "$temp/sing-box.json" || rc=1
     else
-      warn "sing-box binary not found; skipped Hysteria2 runtime validation"
+      warn "找不到 sing-box，无法完成 Hysteria2 配置验证"
+      rc=1
     fi
   fi
   if [[ "$(jq -r '.nginx.mode' "$STATE_FILE")" != "disabled" ]]; then
@@ -5208,6 +5100,7 @@ class Hub:
         self.etxr_bin = etxr_bin
         self.subscription_dir = subscription_dir
         self.connection_limit = asyncio.Semaphore(128)
+        self.report_locks = {}
 
     def node(self, node_id):
         state = read_json(self.state_path)
@@ -5224,7 +5117,11 @@ class Hub:
     def desired_bytes(self, node_id):
         return (self.control_dir / "nodes" / f"{node_id}.json").read_bytes()
 
-    def save_report(self, node_id, report, request=None):
+    async def save_report(self, node_id, report, request):
+        async with self.report_locks.setdefault(node_id, asyncio.Lock()):
+            return await asyncio.to_thread(self._save_report, node_id, report, request.remote)
+
+    def _save_report(self, node_id, report, remote):
         if not isinstance(report, dict):
             raise ValueError("report must be an object")
         if len(json.dumps(report, ensure_ascii=False)) > 1024 * 1024:
@@ -5236,21 +5133,29 @@ class Hub:
             previous = {}
         if not isinstance(previous, dict):
             previous = {}
+        entry_changed = False
+        report.pop("entry_error", None)
+        if "entry" in report and report["entry"] != previous.get("entry"):
+            try:
+                result = subprocess.run(
+                    [self.etxr_bin, "subscriptions", "check-entry", node_id],
+                    input=json.dumps(report["entry"]).encode(),
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+                )
+                entry_changed = result.returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                entry_changed = False
+            if not entry_changed:
+                report.pop("entry")
+                report["entry_error"] = True
+        elif "entry" not in report and previous.get("entry_error"):
+            report["entry_error"] = True
         for key in ("usage", "entry", "domains"):
             if key not in report and isinstance(previous.get(key), dict):
                 report[key] = previous[key]
-        entry = report.get("entry")
-        entry_changed = (
-            isinstance(entry, dict)
-            and entry.get("schema") == 1
-            and isinstance(entry.get("node"), dict)
-            and entry["node"].get("name") == node_id
-            and entry != previous.get("entry")
-        )
         report["node_id"] = node_id
         report["received_at"] = int(time.time())
-        if request is not None:
-            report["remote"] = request.remote
+        report["remote"] = remote
         atomic_json(report_path, report)
         return entry_changed
 
@@ -5316,7 +5221,7 @@ class Hub:
         except (json.JSONDecodeError, aiohttp.ContentTypeError):
             raise web.HTTPBadRequest()
         try:
-            entry_changed = self.save_report(node_id, report, request)
+            entry_changed = await self.save_report(node_id, report, request)
         except ValueError:
             raise web.HTTPBadRequest()
         if entry_changed:
@@ -5338,7 +5243,7 @@ class Hub:
         await ws.prepare(request)
         last_version = ""
         last_heartbeat = 0.0
-        self.save_report(node_id, {"status": "connected"}, request)
+        await self.save_report(node_id, {"status": "connected"}, request)
         while not ws.closed:
             try:
                 desired = json.loads(self.desired_bytes(node_id))
@@ -5361,9 +5266,9 @@ class Hub:
                     payload = json.loads(message.data)
                 except json.JSONDecodeError:
                     continue
-                if payload.get("type") == "report":
+                if isinstance(payload, dict) and payload.get("type") == "report":
                     try:
-                        entry_changed = self.save_report(
+                        entry_changed = await self.save_report(
                             node_id, payload, request
                         )
                     except ValueError:
@@ -5684,6 +5589,8 @@ class Agent:
         env["ETXR_AGENT_APPLY"] = "1"
         process = await asyncio.create_subprocess_exec(
             self.etxr_bin,
+            "--state",
+            self.state_path,
             "control",
             "apply",
             stdin=asyncio.subprocess.PIPE,
@@ -5701,7 +5608,8 @@ class Agent:
             message = (stderr or stdout).decode(errors="replace")[-2000:]
             await self.report(
                 session, base_url, node_id,
-                {"type": "report", "status": "failed", "version": version,
+                {"type": "report", "status": "failed",
+                 "version": self.current_version(), "attempted_version": version,
                  "message": message},
             )
             raise RuntimeError(f"etxr apply failed with code {process.returncode}")
@@ -6137,7 +6045,7 @@ User=root
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
-    ExecStart=/usr/bin/python3 ${CONTROL_HELPER} agent --state ${STATE_FILE} --etxr-bin /usr/local/sbin/etxr --usage-file ${USAGE_FILE} --domain-file ${DOMAIN_FILE}
+ExecStart=/usr/bin/python3 ${CONTROL_HELPER} agent --state ${STATE_FILE} --etxr-bin ${SELF_BIN} --usage-file ${USAGE_FILE} --domain-file ${DOMAIN_FILE}
 Restart=always
 RestartSec=3s
 
@@ -6145,6 +6053,28 @@ RestartSec=3s
 WantedBy=multi-user.target
 EOF
   fi
+
+  cat <<EOF | run tee "$SYSTEMD_UNIT_DIR/etxr-expiry.service" >/dev/null || return 1
+[Unit]
+Description=Apply ETXR user expiration
+ConditionPathExists=${RUNTIME_DIR}/next-expiry
+
+[Service]
+Type=oneshot
+Environment=ETXR_RUNTIME=${RUNTIME_DIR}
+ExecStart=${SELF_BIN} --state ${STATE_FILE} user expire
+EOF
+  cat <<EOF | run tee "$SYSTEMD_UNIT_DIR/etxr-expiry.timer" >/dev/null
+[Unit]
+Description=Check ETXR user expiration
+
+[Timer]
+OnCalendar=minutely
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
+EOF
 }
 
 configure_ufw_from_state() {
@@ -6241,6 +6171,14 @@ cmd_apply() {
   need_root
   require_state
   state_lock_acquire
+  local next_expiry
+  next_expiry="$(jq -r '[.users[] | select(.enabled and (.expires_at // "") != "") |
+    .expires_at | fromdateiso8601 | select(. > now)] | min // empty' "$STATE_FILE")" ||
+    die "用户到期时间无效"
+  local -a units=(etxr-{easytier,limiter,domain-audit,xray,sing-box,meter,control,agent,expiry}.service etxr-expiry.timer)
+  if (( ! DRY_RUN )); then
+    ensure_control_state
+  fi
   cmd_render --out "$GENERATED_DIR" ||
     die "配置生成失败，已停止应用"
   validate_state_semantics ||
@@ -6323,15 +6261,17 @@ cmd_apply() {
       : >"$rollback_dir/subscriptions.existed"
       cp -a "$SUBSCRIPTION_DIR" "$rollback_dir/subscriptions"
     fi
-    for rollback_service in etxr-easytier etxr-limiter etxr-domain-audit etxr-xray etxr-sing-box etxr-meter etxr-control etxr-agent; do
-      if systemctl is-active --quiet "${rollback_service}.service" 2>/dev/null; then
+    [[ ! -f "$RUNTIME_DIR/next-expiry" ]] ||
+      cp -p "$RUNTIME_DIR/next-expiry" "$rollback_dir/next-expiry" || die "无法备份到期计划"
+    for rollback_service in "${units[@]}"; do
+      if systemctl is-active --quiet "$rollback_service" 2>/dev/null; then
         : >"$rollback_dir/${rollback_service}.active"
       fi
-      if systemctl is-enabled --quiet "${rollback_service}.service" 2>/dev/null; then
+      if systemctl is-enabled --quiet "$rollback_service" 2>/dev/null; then
         : >"$rollback_dir/${rollback_service}.enabled"
       fi
-      if [[ -e "$SYSTEMD_UNIT_DIR/${rollback_service}.service" ]]; then
-        cp -a "$SYSTEMD_UNIT_DIR/${rollback_service}.service" \
+      if [[ -e "$SYSTEMD_UNIT_DIR/$rollback_service" ]]; then
+        cp -a "$SYSTEMD_UNIT_DIR/$rollback_service" \
           "$rollback_dir/${rollback_service}.unit"
       fi
     done
@@ -6402,26 +6342,33 @@ cmd_apply() {
     if [[ -n "$nginx_tcp443_backup" ]]; then
       nginx_tcp443_restore_backup "$nginx_tcp443_backup" || true
     fi
+    if [[ -e "$rollback_dir/next-expiry" ]]; then
+      cp -p "$rollback_dir/next-expiry" "$RUNTIME_DIR/next-expiry"
+    else
+      rm -f "$RUNTIME_DIR/next-expiry"
+    fi
+    systemctl disable --now etxr-expiry.timer 2>/dev/null || true
     systemctl daemon-reload 2>/dev/null || true
-    for rollback_service in etxr-easytier etxr-limiter etxr-domain-audit etxr-xray etxr-sing-box etxr-meter etxr-control etxr-agent; do
+    for rollback_service in "${units[@]}"; do
       if [[ -f "$rollback_dir/${rollback_service}.unit" ]]; then
         cp -a "$rollback_dir/${rollback_service}.unit" \
-          "$SYSTEMD_UNIT_DIR/${rollback_service}.service"
+          "$SYSTEMD_UNIT_DIR/$rollback_service"
       else
-        rm -f "$SYSTEMD_UNIT_DIR/${rollback_service}.service"
+        rm -f "$SYSTEMD_UNIT_DIR/$rollback_service"
       fi
     done
     systemctl daemon-reload 2>/dev/null || true
-    for rollback_service in etxr-easytier etxr-limiter etxr-domain-audit etxr-xray etxr-sing-box etxr-meter etxr-control etxr-agent; do
+    for rollback_service in "${units[@]}"; do
+      [[ "$rollback_service" != etxr-expiry.service ]] || continue
       if [[ -f "$rollback_dir/${rollback_service}.enabled" ]]; then
-        systemctl enable "${rollback_service}.service" 2>/dev/null || true
+        systemctl enable "$rollback_service" 2>/dev/null || true
       else
-        systemctl disable "${rollback_service}.service" 2>/dev/null || true
+        systemctl disable "$rollback_service" 2>/dev/null || true
       fi
       if [[ -f "$rollback_dir/${rollback_service}.active" ]]; then
-        systemctl restart "${rollback_service}.service" 2>/dev/null || true
+        systemctl restart "$rollback_service" 2>/dev/null || true
       else
-        systemctl stop "${rollback_service}.service" 2>/dev/null || true
+        systemctl stop "$rollback_service" 2>/dev/null || true
       fi
     done
     if [[ -n "${nb:-}" ]] &&
@@ -6441,7 +6388,7 @@ cmd_apply() {
   }
 
   [[ -x "$XRAY_BIN" ]] || die "Install Xray before apply"
-  "$XRAY_BIN" run -test -config "$GENERATED_DIR/xray.json" ||
+  xray_test_generated "$GENERATED_DIR/xray.json" ||
     die "Xray 配置检查失败，未写入 live 配置"
   if [[ "$hy2_enabled" == "true" ]]; then
     [[ -x "$SING_BOX_BIN" ]] || die "Install sing-box before enabling Hysteria2"
@@ -6695,10 +6642,13 @@ cmd_apply() {
     else
       systemctl disable --now etxr-domain-audit.service 2>/dev/null || true
     fi
+    collect_live_usage
     systemctl enable --now etxr-xray.service ||
       { rollback_apply; die "Xray 服务启动失败"; }
     systemctl restart etxr-xray.service ||
       { rollback_apply; die "Xray 服务重启失败"; }
+    xray_wait_ready "$xray_config" ||
+      { rollback_apply; die "Xray 进程或监听未稳定，已停止发布"; }
 
     if [[ "$hy2_enabled" == "true" ]]; then
       systemctl enable --now etxr-sing-box.service ||
@@ -6719,6 +6669,17 @@ cmd_apply() {
     systemctl restart etxr-meter.service ||
       { rollback_apply; die "单用户流量统计服务重启失败"; }
 
+    # Publish only the next deadline of this successfully rendered state.
+    if [[ -n "$next_expiry" ]]; then
+      printf '%s %s\n' "$next_expiry" "$(sha256sum "$STATE_FILE" | cut -d' ' -f1)" |
+        atomic_write "$RUNTIME_DIR/next-expiry" ||
+        { rollback_apply; die "写入用户到期计划失败"; }
+      systemctl enable --now etxr-expiry.timer ||
+        { rollback_apply; die "启用用户到期任务失败"; }
+    elif [[ -e "$RUNTIME_DIR/next-expiry" ]]; then
+      rm -f "$RUNTIME_DIR/next-expiry" || { rollback_apply; die "清理到期计划失败"; }
+      systemctl disable --now etxr-expiry.timer || warn "停用用户到期定时器失败"
+    fi
     if [[ "$(jq -r '.control.enabled // false' "$STATE_FILE")" == "true" ]]; then
       systemctl enable --now etxr-control.service ||
         { rollback_apply; die "WSS 控制服务启动失败"; }
@@ -6739,6 +6700,10 @@ cmd_apply() {
       systemctl disable --now etxr-agent.service 2>/dev/null || true
     fi
 
+    if [[ "$(jq -r '.control.enabled // false' "$STATE_FILE")" == "true" ]]; then
+      publish_control_desired ||
+        { rollback_apply; die "控制配置发布失败，已保留原目标版本"; }
+    fi
   fi
   rm -f "$quic_manifest" "$tcp443_manifest"
   [[ -z "$nginx_previous" ]] || rm -f "$nginx_previous"
@@ -6995,19 +6960,20 @@ download_xray_release() {
   local destination="$1"
   local arch api version asset_name url dgst_url
   local expected="" sidecar_expected="" actual
-  arch="$(detect_arch_xray)"
+  arch="$(detect_arch_xray)" || die "无法确定 Xray 架构"
   api="$(curl --proto '=https' --tlsv1.2 -fsSL \
-    https://api.github.com/repos/XTLS/Xray-core/releases/latest)"
-  version="$(jq -r '.tag_name' <<<"$api")"
+    https://api.github.com/repos/XTLS/Xray-core/releases/latest)" || die "无法读取 Xray Release"
+  version="$(jq -er '.tag_name' <<<"$api")" || die "Xray Release 缺少版本号"
   asset_name="Xray-linux-${arch}.zip"
   url="$(jq -r --arg n "$asset_name" '.assets[] | select(.name == $n) | .browser_download_url' <<<"$api")"
   dgst_url="$(jq -r --arg n "${asset_name}.dgst" '.assets[] | select(.name == $n) | .browser_download_url' <<<"$api")"
   [[ -n "$url" && "$url" != "null" ]] || die "Xray release asset not found"
-  mkdir -p "$destination"
-  curl --proto '=https' --tlsv1.2 -fL "$url" -o "$destination/xray.zip"
+  mkdir -p "$destination" || die "无法创建 Xray 下载目录"
+  curl --proto '=https' --tlsv1.2 -fL "$url" -o "$destination/xray.zip" || die "Xray 下载失败"
   expected="$(github_asset_sha256 "$api" "$asset_name")"
   if [[ -n "$dgst_url" && "$dgst_url" != "null" ]]; then
-    curl --proto '=https' --tlsv1.2 -fL "$dgst_url" -o "$destination/xray.zip.dgst"
+    curl --proto '=https' --tlsv1.2 -fL "$dgst_url" -o "$destination/xray.zip.dgst" ||
+      die "Xray .dgst 下载失败"
     sidecar_expected="$(parse_xray_sha256_dgst "$destination/xray.zip.dgst")"
     if [[ "$sidecar_expected" =~ ^[0-9a-fA-F]{64}$ ]]; then
       if [[ -n "$expected" && "${expected,,}" != "${sidecar_expected,,}" ]]; then
@@ -7026,8 +6992,8 @@ download_xray_release() {
   [[ "${expected,,}" == "${actual,,}" ]] ||
     die "Xray SHA256 校验失败"
   verify_zip_entries "$destination/xray.zip"
-  mkdir -p "$destination/unpacked"
-  unzip -q "$destination/xray.zip" -d "$destination/unpacked"
+  mkdir -p "$destination/unpacked" || die "无法创建 Xray 解压目录"
+  unzip -q "$destination/xray.zip" -d "$destination/unpacked" || die "Xray 解压失败"
   find "$destination/unpacked" -type l -print -quit |
     grep -q . && die "Unsafe ZIP symlink entry"
   printf '%s\n' "$version" >"$destination/VERSION"
@@ -7364,6 +7330,18 @@ xray_current_version() {
   fi
 }
 
+xray_test_generated() {
+  local version minimum=26.12.22
+  version="$(xray_current_version)" || return 1
+  # 旧核心可能忽略 freedom.firewall，不能仅凭 run -test 判断阻断规则生效。
+  if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+     [[ "$(printf '%s\n' "$version" "$minimum" | sort -V | head -n1)" != "$minimum" ]]; then
+    warn "生成的配置要求 Xray $minimum 或更高版本，当前版本：${version:-未知}"
+    return 1
+  fi
+  "$XRAY_BIN" run -test -config "$1"
+}
+
 xray_latest_version() {
   need_cmd curl
   need_jq
@@ -7391,25 +7369,57 @@ cmd_xray_status() {
   fi
 }
 
+xray_live_config() {
+  local config
+  require_state
+  config="$(jq -er '.xray.config_path' "$STATE_FILE")" || return 1
+  [[ -f "$config" && -s "$config" ]] || return 1
+  printf '%s\n' "$config"
+}
+
+xray_wait_ready() {
+  local config="$1" pid first_pid="" attempt stable=0
+  # Type=simple 的启动结果早于 Xray 绑定端口，自动重启后的新 PID 不算稳定。
+  for ((attempt=0; attempt<10; attempt++)); do
+    systemctl is-active --quiet etxr-xray.service || return 1
+    pid="$(systemctl show etxr-xray.service -p MainPID --value)" || return 1
+    [[ "$pid" =~ ^[1-9][0-9]*$ && "$pid" == "${first_pid:-$pid}" ]] || return 1
+    first_pid="$pid"
+    if xray_check_listeners "$config" "$pid" >/dev/null; then
+      stable=$((stable + 1))
+      (( stable < 3 )) || return 0
+    else
+      stable=0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
 cmd_xray_service_action() {
-  local action="$1"
+  local action="$1" config
+  if (( DRY_RUN )); then
+    log "Would $action etxr-xray.service"
+    return 0
+  fi
   need_root
   need_cmd systemctl
   case "$action" in
-    start)
-      systemctl enable --now etxr-xray.service
+    start|restart)
+      need_cmd ss
+      config="$(xray_live_config)" || die "缺少有效的 Xray live 配置"
+      "$XRAY_BIN" run -test -config "$config" || die "Xray 配置检查失败，未操作服务"
+      if [[ "$action" == start ]]; then
+        systemctl enable --now etxr-xray.service || die "Xray 启动失败"
+      else
+        collect_live_usage
+        systemctl restart etxr-xray.service || die "Xray 重启失败"
+      fi
+      xray_wait_ready "$config" || die "Xray 进程或监听未稳定"
       ;;
     stop)
-      systemctl stop etxr-xray.service
-      ;;
-    restart)
-      if [[ -f "$STATE_FILE" ]]; then
-        require_state
-        local config
-        config="$(jq -r '.xray.config_path' "$STATE_FILE")"
-        [[ ! -f "$config" ]] || "$XRAY_BIN" run -test -config "$config"
-      fi
-      systemctl restart etxr-xray.service
+      collect_live_usage
+      systemctl stop etxr-xray.service || die "Xray 停止失败"
       ;;
     *) die "Unknown Xray service action: $action" ;;
   esac
@@ -7477,73 +7487,113 @@ cmd_xray_check_update() {
   fi
 }
 
+xray_replace_file() {
+  local source="$1" target="$2" mode="$3" staged
+  staged="$(mktemp "${target}.XXXXXX")" || return 1
+  if ! install -m "$mode" "$source" "$staged" || ! mv -fT "$staged" "$target"; then
+    rm -f -- "$staged"
+    return 1
+  fi
+}
+
+xray_activate_release() {
+  local dir="$1" config="$2" backup="$3" assets="$4"
+  local name active=0 restarted=0 installed=0 i
+  local -a files=(xray) targets=("$XRAY_BIN") modes=(755)
+  if systemctl is-active --quiet etxr-xray.service; then
+    active=1
+    need_cmd ss
+    collect_live_usage
+  elif (( $? != 3 )); then
+    die "无法确认 Xray 服务状态"
+  fi
+  for name in geoip.dat geosite.dat; do
+    [[ -f "$dir/$name" ]] || continue
+    mkdir -p "$assets" || die "无法创建 Xray 资源目录"
+    files+=("$name")
+    targets+=("$assets/$name")
+    modes+=(644)
+  done
+  cp -p -- "$XRAY_BIN" "$backup/xray" || die "备份 Xray 失败"
+  for name in "${files[@]:1}"; do
+    [[ ! -f "$assets/$name" ]] || cp -p -- "$assets/$name" "$backup/" || die "备份 $name 失败"
+  done
+  for i in "${!files[@]}"; do
+    if ! xray_replace_file "$dir/${files[i]}" "${targets[i]}" "${modes[i]}"; then
+      warn "替换 ${targets[i]} 失败"
+      break
+    fi
+    installed=$((installed + 1))
+  done
+  if (( installed == ${#files[@]} )); then
+    (( active )) || return 0
+    restarted=1
+    if systemctl restart etxr-xray.service && xray_wait_ready "$config"; then
+      return 0
+    fi
+    warn "Xray 重启失败或进程、监听未稳定"
+  fi
+
+  warn "正在回滚 Xray，备份目录：$backup"
+  for ((i=0; i<installed; i++)); do
+    if [[ "${files[i]}" == xray || -f "$backup/${files[i]}" ]]; then
+      xray_replace_file "$backup/${files[i]}" "${targets[i]}" "${modes[i]}" ||
+        die "恢复 ${targets[i]} 失败，请检查 $backup"
+    else
+      rm -f -- "${targets[i]}" || die "清理 ${targets[i]} 失败"
+    fi
+  done
+  if (( restarted )); then
+    if ! systemctl restart etxr-xray.service || ! xray_wait_ready "$config"; then
+      die "旧文件已恢复，但 Xray 服务未恢复，请检查 $backup"
+    fi
+  fi
+  die "Xray 更新失败，已回滚"
+}
+
 cmd_xray_update() {
+  if (( DRY_RUN )); then
+    log "Would validate the live configuration, back up and update Xray, and restart it if active"
+    return 0
+  fi
   need_root
   need_cmd curl
   need_cmd unzip
   need_cmd sha256sum
+  need_cmd systemctl
   need_jq
-  local current tmp latest candidate config="" stamp backup="" was_active=0
-  current="$(xray_current_version)"
-  tmp="$(mktemp -d)"
-  download_xray_release "$tmp"
-  latest="$(sed 's/^v//' "$tmp/VERSION")"
-  candidate="$tmp/unpacked/xray"
-  "$candidate" version >/dev/null
-
-  printf '当前版本：%s\n目标版本：%s\n' "$current" "$latest"
-  if [[ "$current" == "$latest" && "$FORCE" -ne 1 ]]; then
-    rm -rf "$tmp"
-    log "Xray is already up to date"
-    return
-  fi
-  confirm "确认更新 Xray" || {
-    rm -rf "$tmp"
-    return
-  }
-
-  if [[ -f "$STATE_FILE" ]]; then
-    require_state
-    config="$(jq -r '.xray.config_path' "$STATE_FILE")"
-    if [[ -f "$config" ]]; then
-      "$candidate" run -test -config "$config"
-    elif [[ -f "$GENERATED_DIR/xray.json" ]]; then
-      "$candidate" run -test -config "$GENERATED_DIR/xray.json"
+  local current tmp latest candidate config backup version
+  [[ -x "$XRAY_BIN" ]] || die "请先安装 Xray"
+  config="$(xray_live_config)" || die "缺少有效的 Xray live 配置，未更新"
+  current="$(xray_current_version)" || die "无法读取当前 Xray 版本"
+  tmp="$(mktemp -d)" || die "无法创建 Xray 更新目录"
+  (
+    trap 'rm -rf -- "$tmp"' EXIT
+    download_xray_release "$tmp" || die "Xray 下载失败"
+    read -r latest <"$tmp/VERSION" || die "无法读取 Xray Release 版本"
+    latest="${latest#v}"
+    candidate="$tmp/unpacked/xray"
+    version="$("$candidate" version | awk 'NR == 1 {print $2}')" || die "候选 Xray 无法运行"
+    [[ -n "$latest" && "$version" == "$latest" ]] || die "候选 Xray 版本与 Release 不一致"
+    printf '当前版本：%s\n目标版本：%s\n' "$current" "$latest"
+    if [[ "$current" == "$latest" && "$FORCE" -ne 1 ]]; then
+      log "Xray is already up to date"
+      exit 0
     fi
-  fi
+    confirm "确认更新 Xray" || exit 0
 
-  stamp="$(date -u +%Y%m%dT%H%M%SZ)"
-  mkdir -p "$BACKUP_DIR/xray-binary"
-  if [[ -x "$XRAY_BIN" ]]; then
-    backup="$BACKUP_DIR/xray-binary/xray-${current}-${stamp}"
-    install -m 755 "$XRAY_BIN" "$backup"
-  fi
-  if systemctl is-active --quiet etxr-xray.service 2>/dev/null; then
-    was_active=1
-  fi
-
-  ensure_parent "$XRAY_BIN"
-  install -m 755 "$candidate" "${XRAY_BIN}.new"
-  mv -f "${XRAY_BIN}.new" "$XRAY_BIN"
-  mkdir -p /usr/local/share/xray
-  [[ ! -f "$tmp/unpacked/geoip.dat" ]] ||
-    install -m 644 "$tmp/unpacked/geoip.dat" /usr/local/share/xray/
-  [[ ! -f "$tmp/unpacked/geosite.dat" ]] ||
-    install -m 644 "$tmp/unpacked/geosite.dat" /usr/local/share/xray/
-
-  if (( was_active )); then
-    if ! systemctl restart etxr-xray.service; then
-      warn "Xray restart failed; rolling back binary"
-      [[ -n "$backup" ]] || die "Xray update failed and no previous binary exists"
-      install -m 755 "$backup" "$XRAY_BIN"
-      systemctl restart etxr-xray.service || true
-      rm -rf "$tmp"
-      die "Xray update rolled back"
-    fi
-  fi
-  rm -rf "$tmp"
-  log "Xray updated: $current -> $latest"
-  cmd_xray_status
+    state_lock_acquire
+    config="$(xray_live_config)" || die "缺少有效的 Xray live 配置，未更新"
+    "$candidate" run -test -config "$config" || die "候选 Xray 配置检查失败，未更新"
+    mkdir -p "$BACKUP_DIR/xray-binary" || die "无法创建 Xray 备份目录"
+    backup="$(mktemp -d "$BACKUP_DIR/xray-binary/xray-$current-$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")" ||
+      die "无法创建 Xray 备份目录"
+    xray_activate_release "$tmp/unpacked" "$config" "$backup" /usr/local/share/xray ||
+      die "Xray 更新失败，请检查 $backup"
+    state_lock_release
+    log "Xray updated: $current -> $latest"
+    cmd_xray_status
+  )
 }
 
 cmd_xray() {
@@ -7706,10 +7756,12 @@ validate_pair_bundle() {
     (.master.source_cidr | type == "string" and test("^(|[0-9]{1,3}(\\.[0-9]{1,3}){3}/32)$")) and
     (.easytier.network_name | type == "string" and test("^[A-Za-z0-9._:-]{1,64}$")) and
     (.easytier.network_secret | type == "string" and test("^[A-Za-z0-9._:@+-]{1,256}$")) and
-    (.control.base_url | type == "string" and test("^https://[A-Za-z0-9.-]+(/[A-Za-z0-9._~/-]*)?$")) and
+    (.control.base_url | type == "string" and
+      test("^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$") and
+      (split("/")[2] | split(":") | (.[1] // "443") | tonumber | . >= 1 and . <= 65535)) and
     (.control.node_id == .worker.name) and
     (.control.token | type == "string" and test("^[0-9a-fA-F]{64}$")) and
-    ((.users // []) | type == "array") and
+    (.users | type == "array") and
     (([(.users // [])[].name] | length) == ([(.users // [])[].name] | unique | length)) and
     (([(.users // [])[].uuid] | length) == ([(.users // [])[].uuid] | unique | length)) and
     (([(.users // [])[].subscription_token] | length) ==
@@ -7747,7 +7799,7 @@ validate_pair_bundle() {
     (.direct.reality.path | type == "string" and test("^/[A-Za-z0-9._~/-]+$") and (contains("//") | not) and (contains("..") | not)) and
     (.direct.reality.target | type == "string" and test("^[A-Za-z0-9.-]+:[0-9]{1,5}$")) and
     (.direct.reality.server_name | type == "string" and test("^[A-Za-z0-9.-]+$")) and
-    (.direct.reality.short_id | type == "string" and test("^[0-9a-fA-F]{2,32}$")) and
+    (.direct.reality.short_id | type == "string" and test("^([0-9a-fA-F]{2}){1,8}$")) and
     (.direct.hysteria2.enabled | type == "boolean") and
     (.direct.hysteria2.port | type == "number" and floor == . and . >= 1 and . <= 65535) and
     ((.direct.hysteria2.shared_udp443 // false) | type == "boolean") and
@@ -7921,6 +7973,7 @@ EOF
   done
   [[ -n "$name" ]] || die "--name is required"
   valid_name "$name" || die "Invalid worker name"
+  (( ${#name} <= 58 )) || die "从服务器名称最多 58 个字符，需为自动生成的入口名称保留空间"
   [[ -z "$public_host" ]] || valid_hostname "$public_host" || die "Invalid public host"
   [[ "$expires_minutes" =~ ^[0-9]+$ ]] ||
     die "Invalid expiry minutes"
@@ -7978,9 +8031,6 @@ EOF
   hy2_password="${hy2_password:-$(random_password)}"
   hy2_obfs="${hy2_obfs:-$(random_password)}"
   reality_short="${reality_short:-$(random_hex 8)}"
-  if [[ "$hy2_enabled" == "true" ]]; then
-    ensure_hy2_passwords_for_node "$name"
-  fi
   valid_uuid "$relay_uuid" || die "Invalid relay UUID"
   valid_uuid "$user_uuid" || die "Invalid direct user UUID"
   # EasyTier-only workers ride an already-encrypted tunnel, so the relay
@@ -8012,7 +8062,10 @@ EOF
   control_token="$(random_hex 32)"
   control_url="$(control_base_url)"
 
+  # 从机在加入后才决定是否启用 HY2，通配授权的凭据必须随首次配对一起送达。
+  ensure_hy2_passwords_for_node "$name"
   bundle="$(jq -n \
+    --slurpfile master_state "$STATE_FILE" \
     --argjson expires "$expires_at" \
     --arg name "$name" --arg worker_ip "$worker_ip" \
     --arg master_ip "$master_ip" --arg master_address "$master_address" \
@@ -8044,6 +8097,7 @@ EOF
     {
       version: 2,
       expires_at: $expires,
+      users: $master_state[0].users,
       worker: {
         name: $name,
         easytier_ip: $worker_ip,
@@ -8072,7 +8126,7 @@ EOF
         listen_port: $backup_listen_port,
         decryption: $decryption,
         encryption: $encryption,
-        flow: "xtls-rprx-vision",
+        flow: (if $encryption == "none" then "" else "xtls-rprx-vision" end),
         network: "raw"
       },
       direct: {
@@ -8105,6 +8159,7 @@ EOF
         }
       }
     }')"
+  validate_pair_bundle "$bundle" || die "Pair ID 内容校验失败"
   pairing_id="$(pair_encode "$bundle")"
   local pair_fingerprint
   pair_fingerprint="$(pair_public_fingerprint)"
@@ -8116,16 +8171,11 @@ EOF
       port: (if $public_host != "" then $public_port else $private_port end),
       backup_address: (if $public_host != "" then $worker_ip else "" end),
       backup_port: $private_port,
-      connection_preference: (if $public_host != "" then "public-primary" else "easytier-only" end),
       network: "raw",
       transport: "none",
-      path: "",
-      host: "",
-      server_name: "",
       uuid: $uuid,
       encryption: $encryption,
-      flow: "xtls-rprx-vision",
-      fingerprint: "chrome"
+      flow: (if $encryption == "none" then "" else "xtls-rprx-vision" end)
     }] |
     .xray.routes += [{
       name: $name,
@@ -8143,7 +8193,6 @@ EOF
       name: $name,
       easytier_ip: $worker_ip,
       public_host: $public_host,
-      connection_preference: (if $public_host != "" then "public-primary" else "easytier-only" end),
       public_port: $public_port,
       public_listen_port: $public_listen_port,
       private_relay_port: $private_port,
@@ -8649,7 +8698,7 @@ validate_worker_direct_config() {
       (contains("//") | not) and (contains("..") | not)) and
     (.reality.target | type == "string" and test("^[A-Za-z0-9.-]+:[0-9]{1,5}$")) and
     (.reality.server_name | type == "string" and test("^[A-Za-z0-9.-]+$")) and
-    (.reality.short_id | type == "string" and test("^[0-9a-fA-F]{2,32}$")) and
+    (.reality.short_id | type == "string" and test("^([0-9a-fA-F]{2}){1,8}$")) and
     (.nginx.shared_tcp443 == false or
       (.nginx.mode != "disabled" and .nginx.tls_port == 443) and
       (.reality.enabled == false or
@@ -8796,8 +8845,8 @@ prompt_worker_direct_config() {
     reality_sni="$(prompt_hostname_value 'Reality 客户端填写的伪装域名（SNI）' \
       "${reality_target%%:*}")"
     reality_short="$(prompt_value 'Reality Short ID（直接回车使用随机值）' "$reality_short")"
-    [[ "$reality_short" =~ ^[0-9a-fA-F]{2,32}$ ]] ||
-      die "Reality Short ID 必须是 2 到 32 位十六进制字符"
+    valid_reality_id "$reality_short" ||
+      die "Reality Short ID 必须是 2 到 16 位偶数长度的十六进制字符"
   fi
 
   hy2_obfs=""
@@ -9072,6 +9121,7 @@ EOF
       die "无法解析从服务器本机生成的 Reality x25519 密钥"
   fi
 
+  state_lock_acquire
   FORCE=1
   cmd_init --name "$name" --role exit --domain "$domain" --address "$address" \
     --nginx-mode "$nginx_mode" \
@@ -9083,7 +9133,6 @@ EOF
     --cert "$cert" --key "$key"
   FORCE=0
   local private_relay public_relay='[]' xhttp_routes='[]' reality_inbounds='[]'
-  local worker_users
   private_relay="$(jq -c '{
     name: (.worker.name + "-private"),
     listen: .worker.easytier_ip,
@@ -9149,24 +9198,6 @@ EOF
         short_ids: [$r.short_id]
       }]')"
   fi
-  worker_users="$(jq -c --arg prefix "$(sha1_prefix admin)" \
-    --arg token "$(random_hex 20)" '
-    if ((.users // []) | length) > 0 then
-      .users
-    else [{
-      name: "admin",
-      uuid: .direct.user_uuid,
-      hy2_password: .direct.hysteria2.password,
-      enabled: true,
-      expires_at: null,
-      routes: ["*"],
-      enabled_nodes: ["*"],
-      subscription_prefix: $prefix,
-      subscription_token: $token,
-      speed_limit: {up_mbps: 0, down_mbps: 0},
-      usage_epoch: ""
-    }] end
-  ' <<<"$bundle")"
 
   state_update '
     .easytier = {
@@ -9196,7 +9227,6 @@ EOF
     .control = {
       enabled: false,
       base_path: "",
-      listen: "127.0.0.1",
       port: 18180,
       agent: {
         enabled: true,
@@ -9228,8 +9258,13 @@ EOF
     --arg cert "$cert" --arg key "$key" \
     --arg certificate_pin "$certificate_pin" \
     --argjson certificate_untrusted "$certificate_untrusted" \
-    --argjson users "$worker_users"
+    --argjson users "$(jq -c '.users' <<<"$bundle")"
 
+  # A new pairing replaces the local state even if the master version is unchanged.
+  local state_dir
+  state_dir="$(dirname "$STATE_FILE")"
+  rm -f "$state_dir/control-version" "$state_dir/control-issued-at" ||
+    die "无法重置从服务器同步版本"
   if (( prepare_only )); then
     cmd_render
     printf '\n%s从服务器 %s 配置已生成但未安装服务。%s\n' "$C_GREEN" "$name" "$C_RESET"
@@ -9237,6 +9272,7 @@ EOF
     cmd_apply
     printf '\n%s从服务器 %s 已完成一键安装。%s\n' "$C_GREEN" "$name" "$C_RESET"
   fi
+  state_lock_release
   printf 'EasyTier：%s -> %s:%s\n' \
     "$(jq -r '.worker.easytier_ip' <<<"$bundle")" \
     "$(jq -r '.master.address' <<<"$bundle")" \
@@ -9312,8 +9348,9 @@ cmd_pair_renew() {
     die "原 Pair ID 与从服务器名称不匹配"
   expires_at="$(( $(date +%s) + expires_minutes * 60 ))"
   renewed="$(jq -c --argjson expires "$expires_at" \
-    --argjson users "$(jq '.users' "$STATE_FILE")" \
-    '.expires_at = $expires | .users = $users' <<<"$bundle")"
+    --arg control_url "$(control_base_url)" --slurpfile master_state "$STATE_FILE" \
+    '.expires_at = $expires | .users = $master_state[0].users |
+     .control.base_url = $control_url' <<<"$bundle")"
   validate_pair_bundle "$renewed" || die "续发后的 Pair ID 内容校验失败"
   pairing_id="$(pair_encode "$renewed")"
   state_update '
@@ -9364,20 +9401,18 @@ cmd_pair_remove() {
     .xray.exits |= map(select(.name != $name))
   ' --arg name "$name"
   rm -f "$RUNTIME_DIR/pairs/${name}.id"
-  rm -f "$CONTROL_DIR/nodes/${name}.json" "$CONTROL_DIR/reports/${name}.json"
+  rm -f "$CONTROL_DIR/reports/${name}.json"
   log "Removed paired worker $name"
 }
 
-cmd_control_apply() {
-  local prepare_only=0 payload bundle
+cmd_control_apply() (
+  local prepare_only=0 payload bundle previous rc
   if [[ "${1:-}" == "--prepare-only" ]]; then
     prepare_only=1
     shift
   fi
   (( prepare_only )) || need_root
   require_state
-  [[ "$(jq -r '.node.role' "$STATE_FILE")" == "exit" ]] ||
-    die "control apply 只允许在从服务器执行"
   payload="$(cat)"
   bundle="$(jq -c '
     if type == "array" then {users: ., domain_audit: null}
@@ -9417,6 +9452,14 @@ cmd_control_apply() {
       (.domain_audit.max_domains_per_user | type == "number" and floor == . and . >= 10 and . <= 5000)
     ))
   ' <<<"$bundle" >/dev/null || die "Invalid WSS configuration payload"
+  state_lock_acquire
+  [[ "$(jq -r '.node.role' "$STATE_FILE")" == "exit" ]] ||
+    die "control apply 只允许在从服务器执行"
+  previous="$(mktemp "$(dirname "$STATE_FILE")/.control-state.XXXXXX")" ||
+    die "无法备份从服务器状态"
+  cp -p "$STATE_FILE" "$previous" || die "无法备份从服务器状态"
+  # Keep the state lock until the applied state is committed or restored.
+  trap 'mv -f "$previous" "$STATE_FILE" || die "无法恢复从服务器状态：$previous"' EXIT
   state_update '
     .users = $bundle.users |
     .domain_audit = (
@@ -9434,8 +9477,13 @@ cmd_control_apply() {
   else
     cmd_apply
   fi
+  rc=$?
+  (( rc == 0 && ! DRY_RUN )) || return "$rc"
+  trap - EXIT
+  rm -f "$previous"
+  state_lock_release
   log "WSS configuration applied for $(jq '.users | length' <<<"$bundle") users"
-}
+)
 
 cmd_control_status() {
   require_state
@@ -9443,22 +9491,24 @@ cmd_control_status() {
   role="$(jq -r '.node.role' "$STATE_FILE")"
   if [[ "$role" == "exit" ]]; then
     printf 'Agent：%s\n' "$(systemctl is-active etxr-agent.service 2>/dev/null || true)"
-    printf '当前版本：%s\n' "$(cat "$RUNTIME_DIR/control-version" 2>/dev/null || printf '-')"
+    printf '当前版本：%s\n' "$(cat "$(dirname "$STATE_FILE")/control-version" 2>/dev/null || printf '-')"
     printf '控制地址：%s\n' "$(jq -r '.control.agent.base_url' "$STATE_FILE")"
     return
   fi
-  render_control_desired
   printf '从服务器\t目标版本\t已应用版本\t状态\t最后回报\n'
   while IFS= read -r node; do
     [[ -n "$node" ]] || continue
     name="$(jq -r '.name' <<<"$node")"
-    desired="$(jq -r '.version' "$CONTROL_DIR/nodes/${name}.json")"
+    desired="-"
+    if [[ -f "$CONTROL_DIR/nodes/${name}.json" ]]; then
+      desired="$(jq -r '.version' "$CONTROL_DIR/nodes/${name}.json")"
+    fi
     report="$CONTROL_DIR/reports/${name}.json"
     if [[ -f "$report" ]]; then
       printf '%s\t%s\t%s\t%s\t%s\n' \
         "$name" "${desired:0:12}" \
-        "$(jq -r '.version // "-"' "$report" | cut -c1-12)" \
-        "$(jq -r '.status // "-"' "$report")" \
+        "$(jq -r 'if (.version // "") == "" then "-" else .version end' "$report" | cut -c1-12)" \
+        "$(jq -r 'if .entry_error then "订阅入口校验失败" else .status // "-" end' "$report")" \
         "$(jq -r '.received_at // "-"' "$report")"
     else
       expires="$(jq -r '.expires_at // 0' <<<"$node")"
@@ -9518,7 +9568,7 @@ cmd_subscription() {
   token="$(jq -r '.subscription_token' <<<"$user")"
   prefix="$(jq -r '.subscription_prefix' <<<"$user")"
   domain="$(jq -r '.node.domain' "$STATE_FILE")"
-  if [[ "$(jq -r '.nginx.mode' "$STATE_FILE")" != "disabled" ]]; then
+  if jq -e '.nginx.mode != "disabled" and .subscription.enabled' "$STATE_FILE" >/dev/null; then
     local port suffix=""
     port="$(jq -r '.nginx.tls_port' "$STATE_FILE")"
     [[ "$port" == "443" ]] || suffix=":${port}"
@@ -9571,6 +9621,7 @@ cmd_subscriptions() {
   local action="${1:-}"; shift || true
   case "$action" in
     snapshot) cmd_subscriptions_snapshot "$@" ;;
+    check-entry) validate_worker_subscription_entry "${1:?缺少从服务器名称}" "$(cat)" ;;
     refresh) cmd_subscriptions_refresh "$@" ;;
     *) die "Usage: etxr subscriptions refresh|snapshot" ;;
   esac
@@ -9598,12 +9649,11 @@ cmd_client() {
   user="$(active_user_json "$name")" || die "用户不存在、已暂停或已过期：$name"
   route="$(jq -ce --arg name "$route_name" '.xray.routes[] | select(.name == $name)' "$STATE_FILE")" ||
     die "Route not found: $route_name"
-  jq -e --arg route "$route_name" '
-    (.routes | index("*")) != null or (.routes | index($route)) != null
-  ' <<<"$user" >/dev/null || die "User $name is not allowed on route $route_name"
+  user_node_allowed "$user" "$(jq -r '.node.name' "$STATE_FILE")/xhttp/$route_name" ||
+    die "该用户未开启线路：$route_name"
   domain="$(jq -r '.node.domain' "$STATE_FILE")"
   address="$(jq -r '.node.address' "$STATE_FILE")"
-  tls_port="$(jq -r '.nginx.tls_port' "$STATE_FILE")"
+  tls_port="$(jq -r --argjson r "$route" 'if $r.direct then ($r.public_port // $r.port) else .nginx.tls_port end' "$STATE_FILE")"
   tls_pin="$(public_tls_pin_from_state)"
   valid_certificate_pins "$tls_pin" ||
     die "state.json 中的 TLS 证书指纹格式无效"
@@ -9612,6 +9662,7 @@ cmd_client() {
     --argjson user "$user" --argjson route "$route" \
     --arg domain "$domain" --arg address "$address" \
     --arg tls_pin "$tls_pin" \
+    --argjson xmux "$XHTTP_XMUX" \
     --argjson tls_port "$tls_port" --argjson socks_port "$socks_port" '
     {
       log: {loglevel: "warning"},
@@ -9625,17 +9676,12 @@ cmd_client() {
       outbounds: [{
         tag: ("gateway-" + $route.name),
         protocol: "vless",
-        settings: {
-          vnext: [{
-            address: $address,
-            port: $tls_port,
-            users: [{
-              id: $user.uuid,
-              encryption: ($route.client_encryption // "none"),
-              level: 0
-            } + (if ($route.flow // "") == "" then {} else {flow: $route.flow} end)]
-          }]
-        },
+        settings: ({
+          address: $address,
+          port: $tls_port,
+          id: $user.uuid,
+          encryption: ($route.client_encryption // "none")
+        } + (if ($route.flow // "") == "" then {} else {flow: $route.flow} end)),
         streamSettings: {
           network: "xhttp",
           security: "tls",
@@ -9650,26 +9696,9 @@ cmd_client() {
           xhttpSettings: {
             host: (if ($route.host // "") == "" then $domain else $route.host end),
             path: $route.path,
-            mode: "auto",
-            extra: {
-              noGRPCHeader: false,
-              scMaxEachPostBytes: 1000000,
-              scMinPostsIntervalMs: 30,
-              xPaddingBytes: "100-1000",
-              xmux: {
-                maxConcurrency: "16-32",
-                maxConnections: 0,
-                cMaxReuseTimes: "64-128",
-                cMaxLifetimeMs: 0,
-                hMaxRequestTimes: "800-900",
-                hKeepAlivePeriod: 0
-              }
-            }
+            extra: {xmux: $xmux}
           },
-          sockopt: {
-            tcpFastOpen: false,
-            tcpNoDelay: true
-          }
+          sockopt: {tcpFastOpen: false}
         }
       }]
     }')"
@@ -11043,7 +11072,7 @@ health_service() {
 }
 
 listener_address_owned() {
-  local proto="$1" address="$2" port="$3" owner="$4" line
+  local proto="$1" address="$2" port="$3" owner="$4" pid="${5:-}" line endpoint users
   command -v ss >/dev/null 2>&1 || return 1
   local -a lines=()
   case "$proto" in
@@ -11052,11 +11081,46 @@ listener_address_owned() {
     *) return 1 ;;
   esac
   for line in "${lines[@]}"; do
-    grep -qF "users:((\"${owner}\"" <<<"$line" || continue
-    [[ "$line" == *"${address}:${port}"* ]] && return 0
-    [[ "$address" == "0.0.0.0" && "$line" == *"*:${port}"* ]] && return 0
+    read -r _ _ _ endpoint _ users <<<"$line"
+    [[ "$users" == *"(\"$owner\",pid=${pid:+$pid,}"* ]] || continue
+    [[ "$endpoint" == "$address:$port" ]] && return 0
+    [[ "$address" == "0.0.0.0" && "$endpoint" == "*:$port" ]] && return 0
   done
   return 1
+}
+
+xray_check_listeners() {
+  local config="$1" pid="$2" listeners tag address port failed=0
+  listeners="$(jq -er '.inbounds[] | [.tag, .listen, .port] | @tsv' "$config")" ||
+    return 1
+  while IFS=$'\t' read -r tag address port; do
+    if ! listener_address_owned tcp "$address" "$port" "${XRAY_BIN##*/}" "$pid"; then
+      health_note "Xray 入口 $tag 未监听 $address:$port"
+      failed=1
+    fi
+  done <<<"$listeners"
+  return "$failed"
+}
+
+health_xray_config() {
+  local config="$1" generated="$GENERATED_DIR/xray.json" pid
+  if [[ ! -s "$config" ]] || ! "$XRAY_BIN" run -test -config "$config" >/dev/null 2>&1; then
+    health_result 0 "Xray 配置" "配置为空或核心检查失败"
+    return
+  fi
+  if [[ ! -f "$generated" ]]; then
+    health_result 0 "Xray 配置" "缺少生成文件 $generated"
+  elif cmp -s "$config" "$generated"; then
+    health_result 1 "Xray 配置" "核心检查通过，live/generated 一致"
+  else
+    health_result 0 "Xray 配置" "核心检查通过，但 live 和 generated 不一致"
+  fi
+  if pid="$(systemctl show etxr-xray.service -p MainPID --value)" &&
+     [[ "$pid" =~ ^[1-9][0-9]*$ ]] && xray_check_listeners "$config" "$pid"; then
+    health_result 1 "Xray 监听" "live 配置中的入口全部匹配"
+  else
+    health_result 0 "Xray 监听" "主进程或入口监听不匹配"
+  fi
 }
 
 resolved_ipv4_addresses() {
@@ -11191,41 +11255,49 @@ health_free_local_port() {
 }
 
 health_wait_socks_port() {
-  local port="$1" attempt
+  local port="$1" pid="$2" owner="$3" attempt
   for ((attempt=0; attempt<50; attempt++)); do
-    if timeout 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/$1' \
-      _ "$port" 2>/dev/null; then
-      return 0
-    fi
+    kill -0 "$pid" 2>/dev/null || return 1
+    listener_address_owned tcp 127.0.0.1 "$port" "$owner" "$pid" && return 0
     sleep 0.1
   done
   return 1
 }
 
+# 只有请求失败（1）可能是回环限制，探针自身失败（2）不能降级为提醒。
 health_run_proxy_probe() {
   local binary="$1" config="$2" port="$3" test_url="$4"
-  local pid code log
-  log="$(mktemp)"
-  "$binary" run -c "$config" >"$log" 2>&1 &
+  local pid code="" rc=2 curl_rc=0
+  local -a check=(check -c)
+  HEALTH_PROXY_RESULT="探针程序不可用"
+  command -v "$binary" >/dev/null 2>&1 || return 2
+  [[ "$binary" != "$XRAY_BIN" ]] || check=(run -test -config)
+  HEALTH_PROXY_RESULT="探针配置检查失败"
+  "$binary" "${check[@]}" "$config" >/dev/null 2>&1 || return 2
+
+  "$binary" run -c "$config" >/dev/null 2>&1 &
   pid=$!
-  if ! health_wait_socks_port "$port"; then
-    HEALTH_LAST_PROXY_CODE=000
-    HEALTH_LAST_PROXY_LOG="$(grep -Ei 'failed|error' "$log" 2>/dev/null | tail -n 1)"
-    kill "$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
-    rm -f "$log"
-    return 1
+  HEALTH_PROXY_RESULT="探针启动失败或 SOCKS 未就绪"
+  if health_wait_socks_port "$port" "$pid" "${binary##*/}"; then
+    code="$(curl -sS --noproxy '' --socks5-hostname "127.0.0.1:${port}" \
+      --connect-timeout 4 --max-time 12 -o /dev/null \
+      -w '%{http_code}' "$test_url" 2>/dev/null)" || curl_rc=$?
+    if ! kill -0 "$pid" 2>/dev/null; then
+      HEALTH_PROXY_RESULT="探针运行中退出"
+    elif (( curl_rc != 0 )) || [[ "$code" != 204 && "$code" != 200 ]]; then
+      HEALTH_PROXY_RESULT="代理访问失败（HTTP ${code:-000}，curl $curl_rc）"
+      rc=1
+    else
+      HEALTH_PROXY_RESULT="代理访问 204 正常"
+      [[ "$code" != 200 ]] || HEALTH_PROXY_RESULT="代理访问 200 正常"
+      rc=0
+    fi
   fi
-  code="$(curl -sS --socks5-hostname "127.0.0.1:${port}" \
-    --connect-timeout 4 --max-time 12 -o /dev/null \
-    -w '%{http_code}' "$test_url" 2>/dev/null || true)"
-  HEALTH_LAST_PROXY_CODE="${code:-000}"
-  HEALTH_LAST_PROXY_LOG="$(grep -Ei 'failed|error' "$log" 2>/dev/null | tail -n 1)"
   kill "$pid" 2>/dev/null || true
   wait "$pid" 2>/dev/null || true
-  rm -f "$log"
-  [[ "$code" == 204 || "$code" == 200 ]]
+  return "$rc"
 }
+
 menu_health_check() {
   clear_screen
   printf '%s%s【一键检查】%s\n\n' "$C_BOLD" "$C_CYAN" "$C_RESET"
@@ -11241,13 +11313,13 @@ menu_health_check() {
   local failures=0 warnings=0
   local xray_config sing_config cert key mode role domain address tls_port
   local limited_count easytier_enabled hy2_enabled
-  local generated_xray now test_url baseline_code
-  local listener_bad=0 listener_count=0 listener_tag listener_listen listener_port
+  local now test_url baseline_code
   local route_json et_bad=0 et_count et_latency
   local control_bad=0 control_warn=0 desired_version report_version report_status received age
   local pair_name pair_ip public_host public_port pair_status expires_at
   local sub_bad=0 sub_name sub_prefix sub_token sub_file sub_code
   local xhttp_bad=0 xhttp_tested=0 xhttp_route xhttp_user xhttp_user_name xhttp_config xhttp_port
+  local xhttp_probe_failed=0 HEALTH_PROXY_RESULT
   local hy2_bad=0 hy2_tested=0 hy2_entry hy2_user hy2_node hy2_config hy2_port
   local base_url metrics http_code tcp_time tls_time entry_ip
   local node_name
@@ -11266,7 +11338,6 @@ menu_health_check() {
   tls_port="$(jq -r '.nginx.tls_port // 443' "$STATE_FILE")"
   easytier_enabled="$(jq -r '.easytier.enabled // false' "$STATE_FILE")"
   hy2_enabled="$(jq -r '.hysteria2.enabled // false' "$STATE_FILE")"
-  generated_xray="${RUNTIME_DIR}/generated/xray.json"
   now="$(date +%s)"
   test_url="${ETXR_HEALTH_URL:-http://www.gstatic.com/generate_204}"
 
@@ -11323,36 +11394,7 @@ menu_health_check() {
     health_service etxr-sing-box.service "Hysteria2 核心" true
   fi
 
-  if [[ -s "$xray_config" ]] && "$XRAY_BIN" run -test -config "$xray_config" >/dev/null 2>&1; then
-    if [[ -f "$generated_xray" ]] && cmp -s "$xray_config" "$generated_xray"; then
-      health_result 1 "Xray 配置" "语法有效，live/generated 一致"
-    else
-      health_result 0 "Xray 配置" "语法有效，但 live 和 generated 不一致"
-    fi
-  else
-    health_result 0 "Xray 配置" "配置为空或语法检查失败"
-  fi
-
-  while IFS=$'\t' read -r listener_tag listener_listen listener_port; do
-    [[ -n "$listener_tag" ]] || continue
-    listener_count=$((listener_count + 1))
-    if ! listener_address_owned tcp "$listener_listen" "$listener_port" xray; then
-      listener_bad=$((listener_bad + 1))
-      health_note "Xray 入口 $listener_tag 未监听 ${listener_listen}:${listener_port}"
-    fi
-  done < <(jq -r '
-    [
-      (.xray.routes[]? | {tag: ("path-" + .name), listen: (.listen // "0.0.0.0"), port: .port})
-    ] + [
-      (.xray.reality_inbounds[]? | {tag: ("reality-" + .name), listen: (.listen // "0.0.0.0"), port: (.listen_port // .port)}),
-      (.xray.relay_inbounds[]? | {tag: ("relay-" + .name), listen: (.listen // "0.0.0.0"), port: .port})
-    ] | .[] | [.tag, .listen, (.port | tostring)] | @tsv
-  ' "$STATE_FILE" 2>/dev/null)
-  if (( listener_count > 0 && listener_bad == 0 )); then
-    health_result 1 "Xray 监听" "${listener_count} 个入口全部匹配"
-  else
-    health_result 0 "Xray 监听" "${listener_bad}/${listener_count:-0} 个入口不匹配"
-  fi
+  health_xray_config "$xray_config"
 
   if [[ "$hy2_enabled" == "true" ]]; then
     local hy2_listen hy2_port hy2_shared
@@ -11446,8 +11488,10 @@ menu_health_check() {
       else
         health_result 0 "主控连接" "HTTPS /health 返回 ${sub_code:-无法连接}"
       fi
-      if [[ -s "$RUNTIME_DIR/control-version" ]]; then
-        health_result 1 "配置下发" "已应用版本 $(cut -c1-12 "$RUNTIME_DIR/control-version")"
+      local version_file
+      version_file="$(dirname "$STATE_FILE")/control-version"
+      if [[ -s "$version_file" ]]; then
+        health_result 1 "配置下发" "已应用版本 $(cut -c1-12 "$version_file")"
       else
         health_result 0 "配置下发" "尚未记录已应用版本"
       fi
@@ -11489,7 +11533,10 @@ menu_health_check() {
       report_status="$(jq -r '.status // ""' "$CONTROL_DIR/reports/${pair_name}.json")"
       received="$(jq -r '.received_at // 0' "$CONTROL_DIR/reports/${pair_name}.json")"
       age=$(( now - received ))
-      if [[ "$report_version" != "$desired_version" ]]; then
+      if jq -e '.entry_error' "$CONTROL_DIR/reports/${pair_name}.json" >/dev/null; then
+        control_bad=$((control_bad + 1))
+        health_note "$pair_name：订阅入口校验失败，未更新入口快照"
+      elif [[ "$report_version" != "$desired_version" ]]; then
         control_bad=$((control_bad + 1))
         health_note "$pair_name：目标版本和已应用版本不一致"
       elif [[ "$report_status" != "current" && "$report_status" != "applied" && "$report_status" != "connected" ]]; then
@@ -11558,7 +11605,7 @@ menu_health_check() {
     if (( ${#xhttp_routes[@]} == 0 )); then
       health_result 2 "XHTTP 实测" "没有可测线路"
     else
-      for xhttp_route in "${xhttp_routes[@]:0:5}"; do
+      for xhttp_route in "${xhttp_routes[@]}"; do
         xhttp_user=""
         while IFS= read -r line; do
           if jq -e --arg route "$xhttp_route" --arg key "${node_name}/xhttp/${xhttp_route}" '(.routes // ["*"]) as $r | (.enabled_nodes // ["*"]) as $n | (($r | index("*")) != null or ($r | index($route)) != null) and (($n | index("*")) != null or ($n | index($key)) != null)' <<<"$line" >/dev/null; then
@@ -11568,22 +11615,32 @@ menu_health_check() {
         done < <(jq -c '.users[] | select(.enabled == true and (.expires_at == null or .expires_at == "" or ((.expires_at | fromdateiso8601?) > now)))' "$STATE_FILE")
         [[ -n "$xhttp_user" ]] || continue
         xhttp_user_name="$(jq -r '.name' <<<"$xhttp_user")"
-        xhttp_port="$(health_free_local_port)" || continue
-        xhttp_config="$(mktemp "${TMPDIR:-/tmp}/etxr-health-xhttp.XXXXXX.json")"
-        if cmd_client "$xhttp_user_name" --route "$xhttp_route" --socks-port "$xhttp_port" --out "$xhttp_config" >/dev/null 2>&1 &&
-           health_run_proxy_probe "$XRAY_BIN" "$xhttp_config" "$xhttp_port" "$test_url"; then
-          health_note "$xhttp_route：代理访问 204 正常"
-        else
-          xhttp_bad=$((xhttp_bad + 1))
-          health_note "$xhttp_route：代理访问失败（HTTP ${HEALTH_LAST_PROXY_CODE:-000}；${HEALTH_LAST_PROXY_LOG:-无日志}）"
-        fi
-        rm -f "$xhttp_config"
         xhttp_tested=$((xhttp_tested + 1))
+        if ! xhttp_port="$(health_free_local_port)" ||
+           ! xhttp_config="$(mktemp "${TMPDIR:-/tmp}/etxr-health-xhttp.XXXXXX.json")"; then
+          health_note "$xhttp_route：无法分配探针端口或临时文件"
+          xhttp_probe_failed=1
+          xhttp_bad=$((xhttp_bad + 1))
+          continue
+        fi
+        if ! ( cmd_client "$xhttp_user_name" --route "$xhttp_route" \
+            --socks-port "$xhttp_port" --out "$xhttp_config" ) >/dev/null 2>&1; then
+          HEALTH_PROXY_RESULT="探针配置生成失败"
+          xhttp_probe_failed=1
+          xhttp_bad=$((xhttp_bad + 1))
+        else
+          health_run_proxy_probe "$XRAY_BIN" "$xhttp_config" "$xhttp_port" "$test_url" || {
+            (( $? == 1 )) || xhttp_probe_failed=1
+            xhttp_bad=$((xhttp_bad + 1))
+          }
+        fi
+        health_note "$xhttp_route：$HEALTH_PROXY_RESULT"
+        rm -f "$xhttp_config"
       done
       if (( xhttp_tested == 0 )); then
         health_result 2 "XHTTP 实测" "没有未过期且被授权的用户"
       elif (( xhttp_bad > 0 )); then
-        if [[ "$role" == "exit" ]]; then
+        if [[ "$role" == "exit" && "$xhttp_probe_failed" == 0 ]]; then
           health_result 2 "XHTTP 实测" "本机回环自测失败；主服务器实测正常时可忽略"
         else
           health_result 0 "XHTTP 实测" "${xhttp_bad}/${xhttp_tested} 条线路失败"
@@ -11604,7 +11661,6 @@ menu_health_check() {
     hy2_bad=0
     for hy2_entry in "${hy2_entries[@]}"; do
       [[ "$(jq -r '.hysteria2.enabled // false' <<<"$hy2_entry")" == "true" ]] || continue
-      (( hy2_tested < 5 )) || break
       hy2_node="$(jq -r '.node.name' <<<"$hy2_entry")"
       hy2_user=""
       while IFS= read -r line; do
@@ -11614,9 +11670,14 @@ menu_health_check() {
         fi
       done < <(jq -c '.users[] | select(.enabled == true and (.hy2_password // "") != "" and (.expires_at == null or .expires_at == "" or ((.expires_at | fromdateiso8601?) > now)))' "$STATE_FILE")
       [[ -n "$hy2_user" ]] || continue
-      hy2_port="$(health_free_local_port)" || continue
-      hy2_config="$(mktemp)"
-      jq -n --argjson entry "$hy2_entry" --argjson user "$hy2_user" --argjson socks_port "$hy2_port" '
+      hy2_tested=$((hy2_tested + 1))
+      if ! hy2_port="$(health_free_local_port)" || ! hy2_config="$(mktemp --suffix=.json)"; then
+        health_note "$hy2_node HY2：无法分配探针端口或临时文件"
+        hy2_bad=$((hy2_bad + 1))
+        continue
+      fi
+      HEALTH_PROXY_RESULT="探针配置生成失败"
+      if ! jq -n --argjson entry "$hy2_entry" --argjson user "$hy2_user" --argjson socks_port "$hy2_port" '
         {
           log: {level: "error"},
           inbounds: [{type: "socks", tag: "test-in", listen: "127.0.0.1", listen_port: $socks_port}],
@@ -11628,15 +11689,12 @@ menu_health_check() {
             password: $user.hy2_password,
             tls: {enabled: true, server_name: $entry.node.domain, insecure: ($entry.hysteria2.insecure // false)},
           } + (if ($entry.hysteria2.obfs // "none") == "none" then {} else {obfs: {type: $entry.hysteria2.obfs, password: $entry.hysteria2.obfs_password}} end)]
-        }' >"$hy2_config"
-      if health_run_proxy_probe "$SING_BOX_BIN" "$hy2_config" "$hy2_port" "$test_url"; then
-        health_note "$hy2_node HY2：代理访问 204 正常"
-      else
+        }' >"$hy2_config" ||
+        ! health_run_proxy_probe "$SING_BOX_BIN" "$hy2_config" "$hy2_port" "$test_url"; then
         hy2_bad=$((hy2_bad + 1))
-        health_note "$hy2_node HY2：代理访问失败"
       fi
+      health_note "$hy2_node HY2：$HEALTH_PROXY_RESULT"
       rm -f "$hy2_config"
-      hy2_tested=$((hy2_tested + 1))
     done
     if (( hy2_tested == 0 )); then
       health_result 2 "HY2 实测" "没有已启用的 HY2 入口"

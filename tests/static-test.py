@@ -15,7 +15,7 @@ def main() -> int:
     text = SCRIPT.read_text(encoding="utf-8")
     assert text.startswith("#!/usr/bin/env bash\n")
     assert "set -Eeuo pipefail" in text
-    assert 'VERSION="0.17.17"' in text
+    assert 'VERSION="0.18.0"' in text
     assert "all((.users // [])[];" in text
     assert "--no-relay-vlessenc" in text
     assert '"ntp.*.com"' in text
@@ -33,21 +33,14 @@ def main() -> int:
     assert 'type: "hysteria2"' in text
     # Clash (mihomo) subscription output.
     assert "subscription_clash_hoisted()" in text
-    assert "clash_proxies_for_entry()" in text
     assert "${token}.yaml" in text
     assert "location = /\\(.subscription_prefix)/\\(.subscription_token).yaml" in text
-    assert "type: hysteria2, " in text
     assert "MATCH,🌐 国外流量" in text
     assert "RULE-SET,ai_domain,🤖 AI 服务" in text
     assert "rule-providers:" in text
     # jq field joins must use the escaped separator, never raw 0x1f bytes.
     assert "\x1f" not in text
     assert 'join("\\u001f")' in text
-    # Multi-route nodes need unique proxy names in the generated profile.
-    assert 'name="${entry_name}-${route_name}-XHTTP"' in text
-    # Free-form hy2 passwords are escaped before YAML interpolation.
-    hy2_escape = 'hy2_pw="${hy2_pw//' + "\\" * 2 + "/" + "\\" * 4 + '}"'
-    assert hy2_escape in text
     # Explicit per-service rules must precede the cn fallback ruleset.
     assert text.index("- DOMAIN,testflight.apple.com,🚀 节点选择") < text.index(
         "- RULE-SET,cn_domain,DIRECT,no-resolve"
@@ -199,8 +192,6 @@ def main() -> int:
         text,
         re.S,
     )
-    assert "public-primary" in text
-    assert "easytier-only" in text
     assert "--public-listen-port" in text
     assert "--xhttp-enabled" in text
     assert '--transport must be tls, reality, none, or socks5' in text
@@ -277,7 +268,6 @@ def main() -> int:
     assert "ETXR_DATA_HELPER_END" not in text
     assert "etxr-limiter.service" in text
     assert "etxr-meter.service" in text
-    assert 'dialerProxy: ("limit-socks-" + $u.name)' in text
     assert 'inboundTag: ["hy2-bridge-in"]' in text
 
     # Subscriptions use a per-user SHA1 prefix and random token, never /sub/.
@@ -287,7 +277,6 @@ def main() -> int:
     assert 'cmd_subscriptions_refresh()' in text
     assert 'subscription_worker_entries()' in text
     assert '从服务器不生成订阅，请到主服务器查看' in text
-    assert 'fragment="${entry_name}-${protocol}"' in text
     assert "添加 SOCKS5 出口和 XHTTP Path" in text
     assert "从服务器不提供订阅，请到主服务器复制集中订阅" in text
     assert 'location = /sub/' not in text

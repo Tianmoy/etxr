@@ -113,12 +113,14 @@ async def run() -> None:
         })
         fake_hub_etxr.write_text(
             "#!/usr/bin/env bash\n"
+            'if [[ $2 == check-entry ]]; then exec "$ETXR_TEST_SCRIPT" "$@"; fi\n'
             "printf '%s\\n' \"$*\" >>\"$ETXR_TEST_REFRESH_LOG\"\n",
             encoding="utf-8",
         )
         fake_hub_etxr.chmod(0o755)
         hub_env = dict(os.environ)
         hub_env["ETXR_TEST_REFRESH_LOG"] = str(refresh_log)
+        hub_env["ETXR_TEST_SCRIPT"] = str(SCRIPT)
         write_json(control / "reports" / f"{NODE}.json", [])
 
         hub = await asyncio.create_subprocess_exec(
@@ -168,7 +170,8 @@ async def run() -> None:
                     },
                     "nginx": {"tls_port": 443},
                     "xray": {"routes": [], "reality_inbounds": []},
-                    "hysteria2": {"enabled": False},
+                    "hysteria2": {"enabled": False, "port": 443, "obfs": "none",
+                                  "obfs_password": "", "insecure": False},
                 }
                 async with session.post(
                     f"{base_url}/report/{NODE}",
@@ -178,6 +181,15 @@ async def run() -> None:
                     assert response.status == 200
                 await wait_until(refresh_log.exists)
                 assert "subscriptions refresh" in refresh_log.read_text(encoding="utf-8")
+                broken = {**entry, "nginx": {"tls_port": 65536}}
+                async with session.post(
+                    f"{base_url}/report/{NODE}", headers=headers,
+                    json={"status": "current", "version": "v1", "entry": broken},
+                ) as response:
+                    assert response.status == 200
+                saved = json.loads((control / "reports" / f"{NODE}.json").read_text())
+                assert saved["entry_error"] and saved["entry"] == entry and saved["version"] == "v1"
+                assert len(refresh_log.read_text().splitlines()) == 1
                 async with session.get(
                     f"{base_url}/config/{NODE}", headers=headers
                 ) as response:
@@ -229,7 +241,11 @@ async def run() -> None:
                 }}
             })
             fake_etxr.write_text(
-                "#!/usr/bin/env bash\nset -Eeuo pipefail\ncat >\"$ETXR_TEST_PAYLOAD\"\n",
+                "#!/usr/bin/env bash\nset -Eeuo pipefail\n"
+                '[[ $# == 4 && $1 == --state && $2 == "$ETXR_TEST_STATE" '
+                '&& $3 == control && $4 == apply ]]\n'
+                'cat >"$ETXR_TEST_PAYLOAD"\n'
+                '[[ ! -f "$ETXR_TEST_PAYLOAD.fail" ]]\n',
                 encoding="utf-8",
             )
             fake_etxr.chmod(0o755)
@@ -275,6 +291,7 @@ async def run() -> None:
             )
             agent_env = dict(os.environ)
             agent_env["ETXR_TEST_PAYLOAD"] = str(payload_file)
+            agent_env["ETXR_TEST_STATE"] = str(worker_state)
             agent = await asyncio.create_subprocess_exec(
                 sys.executable,
                 str(helper),
@@ -314,6 +331,7 @@ async def run() -> None:
                 assert report["usage"]["users"]["alice"]["uplink"] == 1234
                 assert report["usage"]["users"]["alice"]["downlink"] == 5678
                 assert report["entry"]["node"]["name"] == NODE
+                assert not report.get("entry_error")
                 pem = certificate.read_bytes()
                 body = pem.split(b"-----BEGIN CERTIFICATE-----", 1)[1]
                 der = base64.b64decode(
@@ -328,6 +346,25 @@ async def run() -> None:
                 assert report["domains"]["users"]["alice"]["unresolved"] == 2
                 domains = report["domains"]["users"]["alice"]["domains"]
                 assert domains["example.com"]["connections"] == 3
+
+                payload_file.with_suffix(".json.fail").touch()
+                write_json(desired, {
+                    "node_id": NODE,
+                    "version": "v4",
+                    "issued_at": issued_at + 3,
+                    "users": [],
+                    "domain_audit": domain_audit,
+                })
+                await wait_until(
+                    lambda: json.loads(report_file.read_text(encoding="utf-8")).get("status")
+                    == "failed"
+                )
+                failed = json.loads(report_file.read_text(encoding="utf-8"))
+                assert failed["version"] == "v3"
+                assert failed["attempted_version"] == "v4"
+                assert version_file.read_text(encoding="utf-8").strip() == "v3"
+                assert issued_at_file.read_text(encoding="utf-8").strip() == str(issued_at + 2)
+                assert json.loads(payload_file.read_text(encoding="utf-8"))["users"] == []
             finally:
                 agent.terminate()
                 await agent.wait()

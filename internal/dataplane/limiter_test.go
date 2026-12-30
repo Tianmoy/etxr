@@ -173,6 +173,88 @@ func TestLimiterTCPAuthenticationAndRelay(t *testing.T) {
 	}
 }
 
+func TestLimiterUDPAssociation(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	control, err := net.Dial("tcp4", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer control.Close()
+	server, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		limit := &userLimit{upload: newTokenBucket(1), download: newTokenBucket(1)}
+		new(limiterServer).handleUDP(context.Background(), server, server, limit)
+	}()
+
+	control.SetDeadline(time.Now().Add(3 * time.Second))
+	reply := make([]byte, 10)
+	if _, err := io.ReadFull(control, reply); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(reply[:8], []byte{5, 0, 0, 1, 127, 0, 0, 1}) {
+		t.Fatalf("unexpected associate reply %v", reply)
+	}
+	relay := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(binary.BigEndian.Uint16(reply[8:]))}
+	client, err := net.DialUDP("udp4", nil, relay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	for _, host := range []string{"127.0.0.1", "::1"} {
+		t.Run(host, func(t *testing.T) {
+			target, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP(host)})
+			if err != nil {
+				if host == "::1" {
+					t.Skipf("IPv6 loopback unavailable: %v", err)
+				}
+				t.Fatal(err)
+			}
+			defer target.Close()
+			deadline := time.Now().Add(3 * time.Second)
+			target.SetDeadline(deadline)
+			client.SetDeadline(deadline)
+			payload := []byte("datagram")
+			packet, err := packUDPResponse(target.LocalAddr().(*net.UDPAddr), payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := client.Write(packet); err != nil {
+				t.Fatal(err)
+			}
+			buf := make([]byte, 256)
+			n, sender, err := target.ReadFromUDP(buf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sender.String() == relay.String() || !bytes.Equal(buf[:n], payload) {
+				t.Fatalf("unexpected outbound datagram from %s: %q", sender, buf[:n])
+			}
+			if _, err := target.WriteToUDP(buf[:n], sender); err != nil {
+				t.Fatal(err)
+			}
+			if n, err = client.Read(buf); err != nil || !bytes.Equal(buf[:n], packet) {
+				t.Fatalf("unexpected SOCKS response %v: %v", buf[:n], err)
+			}
+		})
+	}
+	control.Close()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("UDP relay did not stop when control connection closed")
+	}
+}
+
 func TestInvalidSpeedIsFinite(t *testing.T) {
 	t.Parallel()
 	for _, value := range []float64{math.Inf(1), math.NaN(), -1, 100001} {

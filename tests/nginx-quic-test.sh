@@ -198,6 +198,7 @@ cmp "$TMP/original.conf" "$TMP/nginx/sites-enabled/site.conf"
 mkdir -p "$TMP/tools" "$ETXR_SYSTEMD_UNIT_DIR"
 cat >"$XRAY_BIN" <<'EOF'
 #!/usr/bin/env bash
+if [[ "$1" == version ]]; then echo 'Xray 26.12.22'; fi
 exit 0
 EOF
 cat >"$SING_BOX_BIN" <<'EOF'
@@ -229,6 +230,7 @@ need_root() { return 0; }
 install_data_helper() { return 0; }
 ensure_control_runtime() { return 0; }
 write_systemd_units() { return 0; }
+xray_wait_ready() { return 0; }
 configure_ufw_from_state() { return 0; }
 nginx_bin() { printf '%s' "$TMP/tools/nginx"; }
 nginx_process_running() { return 0; }
@@ -304,7 +306,7 @@ cmd_init --name shared-worker --role exit --domain worker.example.com \
   --xray-config "$TMP/runtime/live/xray.json" \
   --sing-box-config "$TMP/runtime/live/sing-box.json"
 FORCE=0
-cmd_user_add --name admin \
+cmd_user_add --nodes '*' --name admin \
   --uuid 11111111-1111-4111-8111-111111111111 \
   --password TEST-HY2-PASSWORD >/dev/null
 state_update '
@@ -420,7 +422,7 @@ state_update '
 ' --arg site "$TMP/standard/conf.d/etxr.conf" \
   --arg paths "$TMP/standard/live/nginx-paths.conf" \
   --arg root "$TMP/standard/www"
-cmd_user_add --name admin \
+cmd_user_add --nodes '*' --name admin \
   --uuid 11111111-1111-4111-8111-111111111111 \
   --password TEST-HY2-PASSWORD >/dev/null
 check_baota_shared_nginx_layout() { return 0; }

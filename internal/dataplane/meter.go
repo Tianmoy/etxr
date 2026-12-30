@@ -11,7 +11,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -38,6 +37,32 @@ type MeterOptions struct {
 type stateFile struct {
 	Users     []stateUser    `json:"users"`
 	DataPlane stateDataPlane `json:"data_plane"`
+	Xray      struct {
+		RelayInbounds   []entryName `json:"relay_inbounds"`
+		Routes          []entryName `json:"routes"`
+		RealityInbounds []entryName `json:"reality_inbounds"`
+	} `json:"xray"`
+}
+
+type entryName struct {
+	Name string `json:"name"`
+}
+
+func (s *stateFile) relayEmails() map[string]bool {
+	emails := make(map[string]bool, len(s.Xray.RelayInbounds))
+	for _, entry := range s.Xray.RelayInbounds {
+		emails["relay@"+entry.Name] = true
+	}
+	// Xray counters carry no inbound tag. Only policy levels can distinguish
+	// a shared email from a regular user named "relay" on the same entry.
+	delete(emails, "relay@hy2")
+	for _, entry := range s.Xray.Routes {
+		delete(emails, "relay@"+entry.Name)
+	}
+	for _, entry := range s.Xray.RealityInbounds {
+		delete(emails, "relay@"+entry.Name)
+	}
+	return emails
 }
 
 type stateUser struct {
@@ -51,10 +76,11 @@ type stateDataPlane struct {
 }
 
 type usageLedger struct {
-	Schema    int                         `json:"schema"`
-	UpdatedAt int64                       `json:"updated_at"`
-	Raw       map[string]map[string]int64 `json:"raw"`
-	Users     map[string]usageLedgerUser  `json:"users"`
+	Schema        int                         `json:"schema"`
+	UpdatedAt     int64                       `json:"updated_at"`
+	XrayStartedBy int64                       `json:"xray_started_by"`
+	Raw           map[string]map[string]int64 `json:"raw"`
+	Users         map[string]usageLedgerUser  `json:"users"`
 }
 
 type usageLedgerUser struct {
@@ -76,10 +102,15 @@ type xrayStatsPayload struct {
 
 type xrayStat struct {
 	Name  string      `json:"name"`
-	Value interface{} `json:"value"`
+	Value json.Number `json:"value"`
 }
 
-type statsQuery func(context.Context, string, int) (map[string]int64, bool)
+type statsSnapshot struct {
+	counters                map[string]int64
+	startedAfter, startedBy int64
+}
+
+type statsQuery func(context.Context, string, int) (statsSnapshot, error)
 
 type cappedBuffer struct {
 	buffer bytes.Buffer
@@ -98,7 +129,7 @@ func (writer *cappedBuffer) Write(value []byte) (int, error) {
 	return writer.buffer.Write(value)
 }
 
-// RunMeter periodically folds reset-on-read Xray counters into a durable ledger.
+// RunMeter commits usage deltas and their cumulative Xray baseline together.
 func RunMeter(ctx context.Context, options MeterOptions) error {
 	if options.StatePath == "" || options.UsagePath == "" || options.XrayBin == "" {
 		return errors.New("meter paths must not be empty")
@@ -107,11 +138,12 @@ func RunMeter(ctx context.Context, options MeterOptions) error {
 		return errors.New("meter interval must be positive")
 	}
 	for {
-		if err := scrapeUsage(ctx, options, queryStats); err != nil {
-			fmt.Fprintf(os.Stderr, "etxr-meter: %v\n", err)
-		}
+		err := scrapeUsage(ctx, options, queryStats)
 		if options.Once {
-			return nil
+			return err
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "etxr-meter: %v\n", err)
 		}
 		timer := time.NewTimer(options.Interval)
 		select {
@@ -125,66 +157,83 @@ func RunMeter(ctx context.Context, options MeterOptions) error {
 	}
 }
 
-func queryStats(parent context.Context, xrayBin string, port int) (map[string]int64, bool) {
+func queryStats(parent context.Context, xrayBin string, port int) (statsSnapshot, error) {
 	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
-	command := exec.CommandContext(
-		ctx,
-		xrayBin,
-		"api",
-		"statsquery",
-		fmt.Sprintf("--server=127.0.0.1:%d", port),
-		"-pattern",
-		"user>>>",
-		"-reset=true",
-	)
-	output := &cappedBuffer{limit: maxStatsBytes}
-	command.Stdout = output
-	command.Stderr = io.Discard
-	if err := command.Run(); err != nil {
-		return nil, false
+	server := fmt.Sprintf("--server=127.0.0.1:%d", port)
+	call := func(method string, response any, args ...string) error {
+		command := exec.CommandContext(ctx, xrayBin, append([]string{"api", method, server}, args...)...)
+		output := &cappedBuffer{limit: maxStatsBytes}
+		command.Stdout = output
+		if err := command.Run(); err != nil {
+			return fmt.Errorf("Xray %s: %w", method, err)
+		}
+		if err := json.Unmarshal(output.buffer.Bytes(), response); err != nil {
+			return fmt.Errorf("decode Xray %s: %w", method, err)
+		}
+		return nil
 	}
-	var payload xrayStatsPayload
-	if err := json.Unmarshal(output.buffer.Bytes(), &payload); err != nil {
-		return nil, false
+
+	// Xray reports whole seconds and omits zero values. Reject snapshots
+	// when the two uptime samples imply disjoint start times.
+	var before, after struct {
+		NumGoroutine uint32
+		Uptime       uint32
+	}
+	if err := call("statssys", &before); err != nil {
+		return statsSnapshot{}, err
+	}
+	startedBy := time.Now().Unix() - int64(before.Uptime)
+	var payload *xrayStatsPayload
+	if err := call("statsquery", &payload, "-pattern", "user>>>", "-reset=false"); err != nil {
+		return statsSnapshot{}, err
+	}
+	now := time.Now().Unix()
+	if err := call("statssys", &after); err != nil {
+		return statsSnapshot{}, err
+	}
+	if before.NumGoroutine == 0 || after.NumGoroutine == 0 || payload == nil {
+		return statsSnapshot{}, errors.New("invalid Xray stats response")
+	}
+	startedAfter := now - int64(after.Uptime) - 1
+	if startedAfter > startedBy {
+		return statsSnapshot{}, errors.New("Xray restarted during stats query")
 	}
 	values := make(map[string]int64, len(payload.Stats))
 	for _, item := range payload.Stats {
-		if item.Name == "" {
-			continue
+		if _, duplicate := values[item.Name]; item.Name == "" || duplicate {
+			return statsSnapshot{}, errors.New("invalid Xray counter name")
 		}
-		value, ok := parseCounter(item.Value)
-		if ok {
-			values[item.Name] = value
+		var value int64
+		if item.Value != "" {
+			var err error
+			value, err = item.Value.Int64()
+			if err != nil || value < 0 {
+				return statsSnapshot{}, errors.New("invalid Xray counter value")
+			}
 		}
+		values[item.Name] = value
 	}
-	return values, true
-}
-
-func parseCounter(value interface{}) (int64, bool) {
-	switch typed := value.(type) {
-	case string:
-		parsed, err := strconv.ParseInt(typed, 10, 64)
-		return parsed, err == nil
-	case float64:
-		if typed < float64(-1<<63) || typed > float64(1<<63-1) || typed != float64(int64(typed)) {
-			return 0, false
-		}
-		return int64(typed), true
-	case json.Number:
-		parsed, err := typed.Int64()
-		return parsed, err == nil
-	default:
-		return 0, false
-	}
+	return statsSnapshot{counters: values, startedAfter: startedAfter, startedBy: startedBy}, nil
 }
 
 func scrapeUsage(ctx context.Context, options MeterOptions, query statsQuery) error {
+	lock, err := acquireFileLock(options.UsagePath + ".lock")
+	if err != nil {
+		return fmt.Errorf("lock usage ledger: %w", err)
+	}
+	defer lock.Close()
+
 	var state stateFile
 	if err := readJSONLimited(options.StatePath, maxStateBytes, &state); err != nil {
 		return fmt.Errorf("decode state: %w", err)
 	}
-	users := make(map[string]stateUser, len(state.Users))
+	ledger, err := readLedger(options.UsagePath)
+	if err != nil {
+		return err
+	}
+	users := make(map[string]usageLedgerUser, len(state.Users))
+	reset := make(map[string]bool)
 	for _, user := range state.Users {
 		if user.Name == "" || user.UUID == "" {
 			return errors.New("state contains an invalid usage user")
@@ -192,73 +241,62 @@ func scrapeUsage(ctx context.Context, options MeterOptions, query statsQuery) er
 		if _, exists := users[user.Name]; exists {
 			return fmt.Errorf("state contains duplicate user %q", user.Name)
 		}
-		users[user.Name] = user
-	}
-
-	lock, err := acquireFileLock(options.UsagePath + ".lock")
-	if err != nil {
-		return fmt.Errorf("lock usage ledger: %w", err)
-	}
-	defer lock.Close()
-
-	ledger, err := readLedger(options.UsagePath)
-	if err != nil {
-		return err
-	}
-	for name, identity := range users {
-		current, exists := ledger.Users[name]
-		if !exists || current.UUID != identity.UUID || current.UsageEpoch != identity.UsageEpoch {
-			ledger.Users[name] = usageLedgerUser{
-				UUID:       identity.UUID,
-				UsageEpoch: identity.UsageEpoch,
-			}
-		} else if current.Uplink < 0 || current.Downlink < 0 {
-			current.Uplink = max(0, current.Uplink)
-			current.Downlink = max(0, current.Downlink)
-			ledger.Users[name] = current
+		current, exists := ledger.Users[user.Name]
+		if !exists || current.UUID != user.UUID || current.UsageEpoch != user.UsageEpoch {
+			// A replacement identity starts at its first successful snapshot.
+			// A genuinely new user has no earlier counters to discard.
+			reset[user.Name] = exists
+			current = usageLedgerUser{UUID: user.UUID, UsageEpoch: user.UsageEpoch}
 		}
-	}
-	for name := range ledger.Users {
-		if _, exists := users[name]; !exists {
-			delete(ledger.Users, name)
-		}
+		current.Uplink = max(0, current.Uplink)
+		current.Downlink = max(0, current.Downlink)
+		users[user.Name] = current
 	}
 
 	port := state.DataPlane.XrayAPIPort
 	if port == 0 {
 		port = 18182
 	}
-	if stats, ok := query(ctx, options.XrayBin, port); ok {
-		month := usageMonthKey(time.Now())
-		for statName, value := range stats {
-			match := statPattern.FindStringSubmatch(statName)
-			if match == nil {
-				continue
-			}
-			authName := match[1]
-			username := authName
-			if index := strings.LastIndex(authName, "@"); index >= 0 {
-				username = authName[:index]
-			}
-			current, exists := ledger.Users[username]
-			if !exists {
-				continue
-			}
-			if value < 0 {
-				value = 0
-			}
-			if match[2] == "uplink" {
-				current.Uplink = saturatingAdd(current.Uplink, value)
-				current.addMonthly(month, value, 0)
-			} else {
-				current.Downlink = saturatingAdd(current.Downlink, value)
-				current.addMonthly(month, 0, value)
-			}
-			ledger.Users[username] = current
-		}
-		ledger.Raw["xray"] = stats
+	snapshot, err := query(ctx, options.XrayBin, port)
+	if err != nil {
+		return err
 	}
-	ledger.UpdatedAt = time.Now().Unix()
+	now := time.Now()
+	month := usageMonthKey(now)
+	previous := ledger.Raw["xray"]
+	if snapshot.startedAfter > ledger.XrayStartedBy {
+		previous = nil
+	}
+	relayEmails := state.relayEmails()
+	for statName, value := range snapshot.counters {
+		match := statPattern.FindStringSubmatch(statName)
+		if match == nil || relayEmails[match[1]] {
+			continue
+		}
+		username, _, _ := strings.Cut(match[1], "@")
+		current, exists := users[username]
+		if !exists || reset[username] {
+			continue
+		}
+		if baseline := previous[statName]; value >= baseline {
+			value -= baseline
+		}
+		if value == 0 {
+			continue
+		}
+		if match[2] == "uplink" {
+			current.Uplink = saturatingAdd(current.Uplink, value)
+			current.addMonthly(month, value, 0)
+		} else {
+			current.Downlink = saturatingAdd(current.Downlink, value)
+			current.addMonthly(month, 0, value)
+		}
+		users[username] = current
+	}
+	ledger.Users = users
+	ledger.Raw["xray"] = snapshot.counters
+	ledger.XrayStartedBy = snapshot.startedBy
+	ledger.UpdatedAt = now.Unix()
 	if err := atomicJSON(options.UsagePath, ledger); err != nil {
 		return fmt.Errorf("write usage ledger: %w", err)
 	}
