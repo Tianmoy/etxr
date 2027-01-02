@@ -3367,10 +3367,10 @@ subscription_entries() {
           (if $p[0] == "reality_inbounds" then "Reality-XHTTP"
            else (if $r.target == "direct" then "" else $r.target + "-" end) +
                 (if $r.profile == "vlessenc-vision" then "VLESS-Encryption-XHTTP" else "XHTTP" end)
-           end)) as $label |
-        .seen[$label] += 1 |
-        .seen[$label] as $n |
-        .entry.xray |= setpath($p + ["label"]; if $n == 1 then $label else "\($label) #\($n)" end)
+           end)) as $display_name |
+        .seen[$display_name] += 1 |
+        .seen[$display_name] as $n |
+        .entry.xray |= setpath($p + ["label"]; if $n == 1 then $display_name else "\($display_name) #\($n)" end)
       );
       .entry
     )
