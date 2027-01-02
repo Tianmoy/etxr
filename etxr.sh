@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 umask 077
 
-VERSION="0.18.0"
+VERSION="0.18.1"
 XHTTP_XMUX='{"maxConcurrency":"16-32","cMaxReuseTimes":"64-128","hMaxRequestTimes":"800-900"}'
 ETXR_REPOSITORY="${ETXR_REPOSITORY:-Tianmoy/etxr}"
 ETXR_RELEASE_API="${ETXR_RELEASE_API:-https://api.github.com/repos/${ETXR_REPOSITORY}/releases/latest}"
@@ -3669,6 +3669,11 @@ proxy-groups:
   - name: 🚀 节点选择
     type: select
     include-all: true
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+    timeout: 5000
+    lazy: false
+    expected-status: 204
   - name: 🤖 AI 服务
     type: select
     proxies:

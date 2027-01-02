@@ -103,13 +103,14 @@ grep -q 'RULE-SET,ai_domain,🤖 AI 服务' "$clash"
 grep -q 'rule-providers:' "$clash"
 grep -q 'DOMAIN-SUFFIX,steamcontent.com,🎯 全球直连' "$clash"
 grep -A 3 'name: 🌐 国外流量' "$clash" | grep -q '🚀 节点选择'
-# service switch groups and auto-test group are gone
-[[ "$(grep -c '⚡ 自动测速' "$clash")" -eq 0 ]]
+# Delay checks run on the manual selector, not a separate routing group.
+[[ "$(grep -c '^    type: url-test$' "$clash")" -eq 0 ]]
 [[ "$(grep -c 'name: GitHub' "$clash")" -eq 0 ]]
 
 "$EDGE" user nodes alice --nodes "" >/dev/null
 "$EDGE" render >/dev/null
 grep -q 'MATCH,REJECT' "$clash"
+[[ "$(grep -c '^proxy-groups:' "$clash")" -eq 0 ]]
 if "$EDGE" client alice --route master >/dev/null 2>&1; then
   echo "closed node still exported" >&2
   exit 1

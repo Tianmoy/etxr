@@ -1,4 +1,4 @@
-# ETXR v0.18.0
+# ETXR v0.18.1
 
 ETXR 是面向 Debian 12 空白系统的一站式中文菜单脚本，用一份脚本安装主服务器或任意数量的从服务器。它管理 Xray、sing-box、EasyTier、订阅和用户配置，并可复用宝塔 nginx 的 TCP 443。
 
@@ -315,6 +315,7 @@ https://DOMAIN/SHA1_PREFIX/SUBSCRIPTION_TOKEN
 - 从服务器通过现有 WSS/HTTPS 控制通道回报公开入口参数，订阅始终在主服务器生成和读取。
 - 节点名称不包含域名，格式为 `入口机器-协议` 或 `入口机器-出口机器-协议`，重名时追加 ` #2` 等编号。
 - Clash 订阅地址在普通地址后加 `.yaml`，验证基线为 [Mihomo v1.19.36](https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.36)，不保证传统 Clash 可用。支持导出普通及加密 XHTTP、Reality 和 Hysteria2。XHTTP 公信证书使用系统验证；需要固定时，Mihomo 使用首个叶证书指纹。没有获授权的节点时订阅规则为 `MATCH,REJECT`。
+- 加载完整的 Clash YAML 订阅后，Mihomo 会立即通过每个已授权节点访问 `https://www.gstatic.com/generate_204` 测延迟，之后每 5 分钟复测一次，超时 5 秒，预期状态码为 204。「节点选择」保持手动，测速不会切换线路。单独导入节点链接不包含这项设置。
 
 包含订阅令牌和控制 Path 的 nginx 扩展配置使用 `0600`；订阅正文使用 `root:nginx-worker-group 0640`，只允许 Nginx worker 读取。
 

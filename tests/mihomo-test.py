@@ -66,6 +66,47 @@ class Probe(http.server.BaseHTTPRequestHandler):
         self.send_response(204)
         self.end_headers()
 
+    do_HEAD = do_GET
+
+
+def check_auto_delay(root, config, target, cert):
+    groups = [dict(group) for group in config["proxy-groups"]]
+    selector, = [g for g in groups if g.get("interval")]
+    assert selector["type"] == "select" and selector["include-all"] and not selector["lazy"]
+    assert selector["interval"] == 300 and selector["timeout"] == 5000
+    assert selector["url"] == "https://www.gstatic.com/generate_204" and selector["expected-status"] == 204
+
+    # Accelerate the timer and keep probes on loopback. Only read history, never request a delay.
+    selector.update(url=f"http://{LOCAL}:{target}/generate_204", interval=2)
+    api = str(root / "delay.sock")
+    client = {"socks-port": port(), "external-controller-unix": api,
+              "proxies": config["proxies"], "proxy-groups": groups,
+              "unified-delay": config["unified-delay"], "rules": ["MATCH,REJECT"]}
+    (root / "delay.yaml").write_text(json.dumps(client, ensure_ascii=False), encoding="utf-8")
+    names = [p["name"] for p in config["proxies"]]
+    with running(client["socks-port"], MIHOMO, "-d", str(root), "-f", "delay.yaml",
+                 env=dict(os.environ, SSL_CERT_FILE=str(cert))):
+        deadline = time.monotonic() + 15
+        selected = None
+        while True:
+            data = json.loads(run("curl", "-fsS", "--noproxy", "*", "--unix-socket", api,
+                                  "--max-time", "3", "http://localhost/proxies"))["proxies"]
+            group = data[selector["name"]]
+            if selected is None:
+                selected = group["now"]
+                assert selected in names and set(group["all"]) == set(names)
+            assert group["now"] == selected
+            counts = {}
+            for name in names:
+                result = data[name]["extra"].get(selector["url"], {})
+                counts[name] = sum(h["delay"] > 0 for h in result.get("history", []))
+            if min(counts.values()) >= 2:
+                print("Automatic delay checks:", counts)
+                return
+            if time.monotonic() > deadline:
+                raise AssertionError(counts)
+            time.sleep(0.25)
+
 
 def test(root, target):
     state_file = root / "state.json"
@@ -145,6 +186,7 @@ def test(root, target):
                              f"http://{LOCAL}:{target}/")
                 assert status == "204", (proxy["name"], status)
                 print(proxy["name"], status)
+        check_auto_delay(root, config, target, cert)
         meter = [root / "dataplane", "meter", "--state", state_file, "--usage-file",
                  root / "usage.json", "--xray-bin", XRAY, "--once"]
         run(*meter)
